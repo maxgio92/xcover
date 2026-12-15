@@ -60,11 +60,14 @@ directly (besides its own test file). The surface used is small:
 4. Re-run the existing benchmark suite against a gobpfgo build; expect
    identical overhead numbers since the kernel-side cost (the trap) doesn't
    change, only the userspace loader does — but verify, don't assume.
-5. `go.mod`/`go.sum` currently pin `gobpfgo@main` (a moving target) — before
-   landing anything, pin to a specific resolved pseudo-version/commit (the
-   dependency resolver already picked
-   `v0.1.1-0.20261209020112-906be74519eb`), and flag in review that gobpfgo
-   is ~3 weeks old with no tagged release yet.
+5. `go.mod`/`go.sum` on this branch are unmodified. The compile test ran
+   in a throwaway module outside the repository, where the resolver picked
+   `v0.1.1-0.20261209020112-906be74519eb`. Pin a specific version when
+   Phase 1 wires the dependency in. gobpfgo's first tag is v0.1.0
+   (2026-12-01).
+6. Later research corrected several points in these notes (bpftime
+   interception, licence, Go version, memlock). The corrections are in
+   `docs/gobpfgo-migration-plan.md`.
 
 ## What this buys if it lands
 

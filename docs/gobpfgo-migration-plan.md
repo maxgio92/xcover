@@ -15,10 +15,18 @@ version). A pure-Go loader has no system/vendored libbpf to version-mismatch
 against, so that failure mode disappears structurally. It also means
 `CGO_ENABLED=0` builds, no C cross-toolchain for cross-compiles, faster CI.
 
-**Caveat to keep in view throughout:** gobpfgo is very new — repo created
-2026-11-26, no tagged release yet as of this writing (pinned to a resolved
-pseudo-version, not a tag). Track this explicitly; don't let urgency to
-"fix CI" override normal scrutiny of a brand-new dependency.
+**Caveats to keep in view throughout:**
+
+- **New dependency.** The gobpfgo repository was created on 2026-11-26 and
+  has a single author. Its first tagged release is v0.1.0 (2026-12-01); the
+  spike resolved a pseudo-version past that tag. Do not let urgency to
+  "fix CI" override normal scrutiny of a brand-new dependency.
+- **Licence.** gobpfgo is LGPL-2.1-only (libbpf itself is dual licensed
+  BSD-2-Clause or LGPL-2.1). xcover is MIT and Go links statically, so
+  release binaries would carry LGPL obligations. This needs an explicit
+  decision before Phase 4.
+- **Go version.** gobpfgo requires Go 1.27.0 and xcover's `go.mod` declares
+  Go 1.26.1, so the migration raises xcover's Go floor.
 
 ---
 
@@ -35,10 +43,11 @@ pseudo-version, not a tag). Track this explicitly; don't let urgency to
   `CONFIG_DEBUG_INFO_BTF=y`) — this was not available in the sandbox that
   did Phase 0, so the kernel-side attach/ring-buffer round trip is
   **unverified**, only the Go-level API wiring is confirmed to compile.
-- [ ] **Phase 2 — rip out the CGo/libbpf build chain** (Makefile
-  `libbpfgo-static` target, the `libbpfgo` git submodule, CI's
-  "Install dependencies"/"Install bpftool and libbpf" steps in every
-  `ci.yml` job, `go-fix.yml`'s equivalent). NOT STARTED, gated on Phase 1.
+- [ ] **Phase 2: rip out the CGo/libbpf build chain** (Makefile
+  `libbpfgo-static` target, the `libbpfgo` git submodule, the cgo
+  dependencies and libbpf install in every `ci.yml` job, `go-fix.yml`'s
+  equivalent). clang stays, because the BPF object is still compiled from
+  C. NOT STARTED, gated on Phase 1, including the bpftime gate below.
 - [ ] **Phase 3 — bench and compare** against the existing benchmark
   suite (the one behind the ~1.2µs/call number used in the OpenSouthCode
   2026 talk — see `docs/talks/opensouthcode-2026/`). NOT STARTED.
@@ -85,19 +94,25 @@ grep -rln "aquasecurity/libbpfgo" --include="*.go" .
    attach `uprobe_multi` against a real test binary, and confirm the ring
    buffer yields correct `seen_funcs` events end to end. Phase 0 only proved
    the Go-level types line up at compile time.
-2. `SkipMemlockBump` — libbpfgo exposes this for old kernels needing
-   `setrlimit(RLIMIT_MEMLOCK)` bumped before BPF object load. Check if
-   gobpfgo needs/has an equivalent, or if it's a non-issue on modern
-   kernels (rlimit bumping was superseded by BPF memory accounting around
-   5.11 — xcover's supported kernel floor is already 6.6, so this may be a
-   complete non-issue, but confirm, don't assume).
-3. Confirm `make xcover-userspace` (bpftime mode, see
-   `docs/xcover_userspace_bpf.md`) still works with a gobpfgo-based build.
-   bpftime intercepts libbpf's syscalls via `LD_PRELOAD`
-   (`perf_event_open`/`bpf_link_create`); a pure-Go loader talks to the
-   kernel directly via `golang.org/x/sys/unix` syscalls, which should still
-   be interceptable the same way, but this needs an actual bpftime run to
-   confirm, not just reasoning about it.
+2. `SkipMemlockBump`: answered, no equivalent is needed. gobpfgo ports
+   libbpf's `bump_rlimit_memlock` and `probe_memcg_account`
+   (`internal/sys/memlock.go`) and bumps the limit only where the kernel
+   needs it. Linux charges BPF memory to the memory cgroup from 5.11, and
+   xcover's floor is 6.6.
+3. **Phase 1 gate: bpftime mode.** `make xcover-userspace` (see
+   `docs/userspace-bpf.md`) breaks with a cgo-free build, for two reasons:
+   - xcover re-executes itself with the bpftime syscall server in
+     `LD_PRELOAD`. A `CGO_ENABLED=0` Go binary is static, so the dynamic
+     loader never runs and the preload is ignored.
+   - At the pinned bpftime commit (1226e299) the syscall server intercepts
+     only libc symbols (`syscall`, `ioctl`, `mmap`, `close`, `epoll_wait`).
+     gobpfgo calls `unix.Syscall(unix.SYS_BPF, ...)` and
+     `unix.PerfEventOpen` directly, which bypass libc.
+
+   bpftime master has since added raw syscall interception through seccomp
+   (`runtime/syscall-server/seccomp_raw_syscall.cpp`). The likely fix is a
+   newer bpftime pin plus a dynamically linked `xcover-userspace` binary.
+   Prove it with a real bpftime run before Phase 2 removes anything.
 4. Re-run the existing benchmark suite (`benchmark/` dir, referenced in the
    OpenSouthCode talk) against a gobpfgo build. Expect identical per-call
    overhead since the dominant cost is the kernel trap itself, which doesn't
@@ -120,10 +135,12 @@ grep -rln "aquasecurity/libbpfgo" --include="*.go" .
 - Makefile: `LIBBPFGO_GIT`, `LIBBPFGO`, the `libbpfgo-static`/`libbpfgo-dynamic`
   targets, `CGO_CFLAGS`/`CGO_LDFLAGS` definitions and every target that sets
   them (`xcover`, `xcover-userspace`, `test`, `test-integration`, `docs`)
-- CI (`ci.yml`): the "Install dependencies" (clang/llvm/libbpf-dev/gcc/etc.)
-  and "Install bpftool and libbpf" steps in `build`, `test`, `e2e`,
-  `e2e-kernel`, and `lint` jobs — all of them, since all currently need the
-  CGo toolchain to build/vet/test
+- CI (`ci.yml`): the cgo parts of the "Install dependencies" step (gcc,
+  libelf, zlib, libbpf-dev) and the libbpf install in "Install bpftool and
+  libbpf", in the `build`, `test`, `e2e`, `e2e-kernel` and `lint` jobs.
+  clang and llvm stay: `trace.bpf.o` is not committed and the Makefile
+  compiles it with `clang -target bpf`. bpftool is needed only to
+  regenerate `bpf/vmlinux.h`, which is committed.
 - CI (`go-fix.yml`): the `make libbpfgo-static` step added in PR #247 (this
   whole workaround becomes unnecessary — `go fix ./...` on a pure-Go module
   needs nothing but `setup-go`)

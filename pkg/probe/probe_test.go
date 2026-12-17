@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
-	bpf "github.com/aquasecurity/libbpfgo"
+	"github.com/gobpfgo/gobpfgo/bpf"
+	"github.com/gobpfgo/gobpfgo/libbpf"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
@@ -74,17 +77,14 @@ func TestWithFuncCount(t *testing.T) {
 // openEmbeddedModule opens the embedded BPF object without loading it. Opening
 // only parses the ELF, so it needs no privileges; map attributes can still be
 // changed at this stage.
-func openEmbeddedModule(t *testing.T) *bpf.Module {
+func openEmbeddedModule(t *testing.T) *bpf.Object {
 	t.Helper()
 	data, err := probeFS.ReadFile(filepath.Join(outputPath, ProbePath))
 	require.NoError(t, err)
-	mod, err := bpf.NewModuleFromBufferArgs(bpf.NewModuleArgs{
-		BPFObjBuff:      data,
-		BPFObjName:      ProgName,
-		SkipMemlockBump: true,
-	})
+	name := ProgName
+	mod, err := bpf.OpenMem(data, &libbpf.BpfObjectOpenOpts{ObjectName: &name})
 	require.NoError(t, err)
-	t.Cleanup(mod.Close)
+	t.Cleanup(func() { _ = mod.Close() })
 	return mod
 }
 
@@ -106,8 +106,8 @@ func TestResizeSeenFuncs(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mod := openEmbeddedModule(t)
-			seenFuncs, err := mod.GetMap(seenFuncsBPFMapName)
-			require.NoError(t, err)
+			seenFuncs := mod.Map(seenFuncsBPFMapName)
+			require.NotNil(t, seenFuncs)
 			compiled := seenFuncs.MaxEntries()
 			require.NotZero(t, compiled)
 
@@ -121,11 +121,11 @@ func TestResizeSeenFuncs(t *testing.T) {
 // reads: a one-slot array of u64.
 func TestEmbeddedObjectHasDropsMap(t *testing.T) {
 	mod := openEmbeddedModule(t)
-	drops, err := mod.GetMap(dropsBPFMapName)
-	require.NoError(t, err)
-	require.Equal(t, bpf.MapTypeArray, drops.Type())
+	drops := mod.Map(dropsBPFMapName)
+	require.NotNil(t, drops)
+	require.Equal(t, libbpf.BPF_MAP_TYPE_ARRAY, drops.Type())
 	require.Equal(t, uint32(1), drops.MaxEntries())
-	require.Equal(t, 8, drops.ValueSize())
+	require.Equal(t, uint32(8), drops.ValueSize())
 }
 
 // TestEmbeddedObjectHasNoPrintk pins that the default BPF object keeps
@@ -216,8 +216,8 @@ func TestResizeEventsRingBuf(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mod := openEmbeddedModule(t)
-			events, err := mod.GetMap(evtRingBufBPFMapName)
-			require.NoError(t, err)
+			events := mod.Map(evtRingBufBPFMapName)
+			require.NotNil(t, events)
 			compiled := events.MaxEntries()
 			require.NotZero(t, compiled)
 
@@ -231,39 +231,36 @@ func TestResizeEventsRingBuf(t *testing.T) {
 // a 16 MiB BPF ring buffer, which the default --ringbuf-size mirrors.
 func TestEmbeddedObjectRingBufDefault(t *testing.T) {
 	mod := openEmbeddedModule(t)
-	events, err := mod.GetMap(evtRingBufBPFMapName)
-	require.NoError(t, err)
-	require.Equal(t, bpf.MapTypeRingbuf, events.Type())
+	events := mod.Map(evtRingBufBPFMapName)
+	require.NotNil(t, events)
+	require.Equal(t, libbpf.BPF_MAP_TYPE_RINGBUF, events.Type())
 	require.Equal(t, uint32(1<<24), events.MaxEntries())
 }
 
 // TestLoadError pins the load failure text: the size the kernel was asked to
 // allocate is always named, the --ringbuf-size hint follows ENOMEM only, and
-// the errno stays reachable through errors.Is. The cause mirrors libbpfgo's
-// BPFLoadObject wrapping ("failed to load BPF object: %w").
+// the errno stays reachable through errors.Is. The cause is the *libbpf.Error
+// that (*bpf.Object).Load returns, which unwraps to its errno.
 func TestLoadError(t *testing.T) {
+	const prefix = "failed to load bpf module handle_user_function with a 16777216 byte events ring buffer: "
+	const hint = "; lower --ringbuf-size"
+
 	tests := []struct {
-		name  string
-		errno unix.Errno
-		want  string
+		name     string
+		errno    unix.Errno
+		wantHint bool
 	}{
-		{
-			name:  "ENOMEM names the size and hints at the flag",
-			errno: unix.ENOMEM,
-			want:  "failed to load bpf module handle_user_function with a 16777216 byte events ring buffer: failed to load BPF object: cannot allocate memory; lower --ringbuf-size",
-		},
-		{
-			name:  "EPERM names the size without the hint",
-			errno: unix.EPERM,
-			want:  "failed to load bpf module handle_user_function with a 16777216 byte events ring buffer: failed to load BPF object: operation not permitted",
-		},
+		{name: "ENOMEM names the size and hints at the flag", errno: unix.ENOMEM, wantHint: true},
+		{name: "EPERM names the size without the hint", errno: unix.EPERM},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cause := fmt.Errorf("failed to load BPF object: %w", tt.errno)
+			cause := &libbpf.Error{Op: "bpf_object__load", Errno: tt.errno}
 			err := loadError(ProgName, 1<<24, cause)
-			require.EqualError(t, err, tt.want)
+			require.True(t, strings.HasPrefix(err.Error(), prefix), err.Error())
+			require.Equal(t, tt.wantHint, strings.HasSuffix(err.Error(), hint), err.Error())
+			require.Equal(t, tt.wantHint, errors.Is(err, unix.ENOMEM))
 			require.ErrorIs(t, err, tt.errno)
 		})
 	}

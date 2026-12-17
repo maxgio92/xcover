@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"encoding/binary"
@@ -8,9 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"unsafe"
+	"sync"
 
-	bpf "github.com/aquasecurity/libbpfgo"
+	"github.com/gobpfgo/gobpfgo/bpf"
+	"github.com/gobpfgo/gobpfgo/libbpf"
 	"github.com/pkg/errors"
 	log "github.com/rs/zerolog"
 	"golang.org/x/sys/unix"
@@ -38,11 +40,17 @@ type Probe struct {
 	Name string
 	data []byte
 
-	bpfMod  *bpf.Module
-	bpfProg *bpf.BPFProg
-	links   []*bpf.BPFLink
+	bpfMod  *bpf.Object
+	bpfProg *bpf.Program
+	links   []*bpf.Link
 
 	EvtBuf *bpf.RingBuffer
+
+	// evtBufMu serialises Poll and Close on EvtBuf: Close unmaps the ring a
+	// running Poll reads. evtBufStop is closed by CloseEventBuf to end the
+	// poll loop and release a sample callback blocked on a full channel.
+	evtBufMu   sync.Mutex
+	evtBufStop chan struct{}
 
 	userspaceBPF bool
 	funcCount    int
@@ -98,7 +106,7 @@ func (p *Probe) FuncCount() int {
 // max_entries compiled into the object is kept. A binary built with the
 // e2etest tag may cap the size further through seenFuncsCapOverride so the
 // e2e suite can provoke the drops warning.
-func resizeSeenFuncs(seenFuncs *bpf.BPFMap, funcCount int) error {
+func resizeSeenFuncs(seenFuncs *bpf.Map, funcCount int) error {
 	if funcCount <= 0 {
 		return nil
 	}
@@ -144,7 +152,7 @@ func ValidateRingBufSize(n uint64) error {
 // resizeEventsRingBuf sets the events ring buffer capacity in bytes before
 // the object is loaded; max_entries is immutable afterwards. With size 0 the
 // max_entries compiled into the object is kept.
-func resizeEventsRingBuf(events *bpf.BPFMap, size uint32) error {
+func resizeEventsRingBuf(events *bpf.Map, size uint32) error {
 	if size == 0 {
 		return nil
 	}
@@ -204,42 +212,38 @@ func (p *Probe) Init(_ context.Context) error {
 		return errors.Wrap(err, "error reading bpf program file")
 	}
 
-	p.bpfMod, err = bpf.NewModuleFromBufferArgs(bpf.NewModuleArgs{
-		BPFObjBuff:      p.Data(),
-		BPFObjName:      p.Name,
-		SkipMemlockBump: true,
-	})
+	p.bpfMod, err = bpf.OpenMem(p.Data(), &libbpf.BpfObjectOpenOpts{ObjectName: &p.Name})
 	if err != nil {
 		return errors.Wrapf(err, "failed to load bpf module: %s", p.Name)
 	}
 
-	p.bpfProg, err = p.bpfMod.GetProgram(p.Name)
-	if err != nil {
-		return errors.Wrapf(err, "failed to get bpf program: %s", p.Name)
+	p.bpfProg = p.bpfMod.Program(p.Name)
+	if p.bpfProg == nil {
+		return errors.Errorf("failed to get bpf program: %s", p.Name)
 	}
 
 	// uprobe_multi requires an explicit expected attach type so the kernel knows
 	// to use BPF_LINK_TYPE_UPROBE_MULTI. For the classic single-uprobe path
 	// (bpftime mode) we leave expected_attach_type at its default (0).
 	if !p.userspaceBPF {
-		if err := p.bpfProg.SetExpectedAttachType(bpf.BPFAttachTypeTraceUprobeMulti); err != nil {
-			return errors.Wrapf(err, "failed to set expected attach type %s", bpf.BPFAttachTypeTraceUprobeMulti)
+		if err := p.bpfProg.SetExpectedAttachType(libbpf.BPF_TRACE_UPROBE_MULTI); err != nil {
+			return errors.Wrapf(err, "failed to set expected attach type %d (BPF_TRACE_UPROBE_MULTI)", libbpf.BPF_TRACE_UPROBE_MULTI)
 		}
 	}
 
 	// The seen_funcs hash must hold one entry per traced function, otherwise
 	// functions beyond its capacity lose in-kernel dedup.
-	seenFuncs, err := p.bpfMod.GetMap(seenFuncsBPFMapName)
-	if err != nil {
-		return errors.Wrapf(err, "failed to get bpf map %s", seenFuncsBPFMapName)
+	seenFuncs := p.bpfMod.Map(seenFuncsBPFMapName)
+	if seenFuncs == nil {
+		return errors.Errorf("failed to get bpf map %s", seenFuncsBPFMapName)
 	}
 	if err := resizeSeenFuncs(seenFuncs, p.funcCount); err != nil {
 		return err
 	}
 
-	events, err := p.bpfMod.GetMap(evtRingBufBPFMapName)
-	if err != nil {
-		return errors.Wrapf(err, "failed to get bpf map %s", evtRingBufBPFMapName)
+	events := p.bpfMod.Map(evtRingBufBPFMapName)
+	if events == nil {
+		return errors.Errorf("failed to get bpf map %s", evtRingBufBPFMapName)
 	}
 	if err := resizeEventsRingBuf(events, p.ringBufSize); err != nil {
 		return err
@@ -249,7 +253,7 @@ func (p *Probe) Init(_ context.Context) error {
 	effective := events.MaxEntries()
 	p.logger.Info().Uint32("bytes", effective).Msg("events ring buffer size")
 
-	if err := p.bpfMod.BPFLoadObject(); err != nil {
+	if err := p.bpfMod.Load(); err != nil {
 		return loadError(p.Name, effective, err)
 	}
 
@@ -268,9 +272,10 @@ func (p *Probe) Init(_ context.Context) error {
 // (e.g. malformed BPF object, missing kernel features) is left at Warn since
 // it is not otherwise surfaced and may be actionable.
 //
-// These substrings are coupled to libbpf's English log wording and may drift
-// across libbpf version bumps; re-check them against libbpf.c when updating
-// the vendored libbpf/libbpfgo version.
+// gobpfgo v0.2.0 emits none of these: it reports an attach failure in the
+// returned error's Log field, not through the print function. The filter
+// only guards against a later version logging libbpf's wording, so re-check
+// the substrings against the gobpfgo source when updating it.
 var noisyAttachFailureSubstrings = []string{
 	"failed to attach multi-uprobe",              // bpf_link_create() for BPF_TRACE_UPROBE_MULTI
 	"failed to add legacy uprobe event",          // legacy uprobe: uprobe_events write
@@ -291,17 +296,16 @@ func isNoisyAttachFailure(msg string) bool {
 }
 
 func (p *Probe) configureBPFLogger() {
-	bpf.SetLoggerCbs(bpf.Callbacks{
-		Log: func(level int, msg string) {
-			if level != bpf.LibbpfWarnLevel {
-				return
-			}
-			if isNoisyAttachFailure(msg) {
-				p.logger.Debug().Msgf("libbpf warning: %s", msg)
-				return
-			}
-			p.logger.Warn().Msgf("libbpf warning: %s", msg)
-		},
+	libbpf.LibbpfSetPrint(func(level libbpf.LibbpfPrintLevel, msg string) {
+		if level != libbpf.LIBBPF_WARN {
+			return
+		}
+		msg = strings.TrimSuffix(msg, "\n")
+		if isNoisyAttachFailure(msg) {
+			p.logger.Debug().Msgf("libbpf warning: %s", msg)
+			return
+		}
+		p.logger.Warn().Msgf("libbpf warning: %s", msg)
 	})
 }
 
@@ -314,7 +318,7 @@ func (p *Probe) Attach(_ context.Context, exePath string, offsets, cookies []uin
 	// pid by thread instead of thread group. The explicit attach used here
 	// does not consult libbpf's feature probe for that bug; CheckPIDFilter
 	// replicates it so the tracer can warn before attaching.
-	link, err := p.bpfProg.AttachUprobeMulti(p.pid, exePath, offsets, cookies)
+	link, err := p.bpfProg.AttachUprobeMulti(p.pid, exePath, "", &libbpf.BpfUprobeMultiOpts{Offsets: offsets, Cookies: cookies})
 	if err != nil {
 		if len(cookies) > 0 {
 			return errors.Wrapf(err, "error attaching uprobe_multi link for %d functions (first cookie 0x%x)", len(cookies), cookies[0])
@@ -330,59 +334,100 @@ func (p *Probe) Attach(_ context.Context, exePath string, offsets, cookies []uin
 // such call, not distinct functions, so it is an upper bound on the functions
 // missing from the report.
 func (p *Probe) Drops() (uint64, error) {
-	m, err := p.bpfMod.GetMap(dropsBPFMapName)
-	if err != nil {
-		return 0, errors.Wrapf(err, "failed to get bpf map %s", dropsBPFMapName)
+	m := p.bpfMod.Map(dropsBPFMapName)
+	if m == nil {
+		return 0, errors.Errorf("failed to get bpf map %s", dropsBPFMapName)
 	}
-	key := uint32(0)
-	val, err := m.GetValue(unsafe.Pointer(&key))
-	if err != nil {
+	if size := m.ValueSize(); size != 8 {
+		return 0, errors.Errorf("bpf map %s: value size %d, want 8", dropsBPFMapName, size)
+	}
+	var key [4]byte
+	var val [8]byte
+	if err := m.Lookup(key[:], val[:], 0); err != nil {
 		return 0, errors.Wrapf(err, "failed to lookup bpf map %s", dropsBPFMapName)
 	}
-	if len(val) != 8 {
-		return 0, errors.Errorf("bpf map %s: value size %d, want 8", dropsBPFMapName, len(val))
-	}
-	return binary.LittleEndian.Uint64(val), nil
+	return binary.LittleEndian.Uint64(val[:]), nil
 }
 
-func (p *Probe) InitEventBuf(ctx context.Context) (chan []byte, error) {
-	var err error
+func (p *Probe) InitEventBuf(_ context.Context) (chan []byte, error) {
+	m := p.bpfMod.Map(evtRingBufBPFMapName)
+	if m == nil {
+		return nil, errors.Errorf("failed to get bpf map %s", evtRingBufBPFMapName)
+	}
 
 	events := make(chan []byte, EventsChBufSize)
+	stop := make(chan struct{})
 
-	p.EvtBuf, err = p.bpfMod.InitRingBuf(evtRingBufBPFMapName, events)
+	// The send blocks while the channel is full, so the poller stops
+	// consuming and the kernel side counts the overflow in the drops map
+	// instead of samples being lost here. data aliases the ring and is only
+	// valid during the callback, hence the copy.
+	rb, err := bpf.NewRingBuffer(m, func(data []byte) int {
+		select {
+		case events <- bytes.Clone(data):
+			return 0
+		case <-stop:
+			return -int(unix.ECANCELED)
+		}
+	})
 	if err != nil {
 		return nil, errors.Wrapf(err, "error initializing ring buffer %s", evtRingBufBPFMapName)
 	}
+	p.EvtBuf = rb
+	p.evtBufStop = stop
 
 	return events, nil
 }
 
-// PollEventBuf runs libbpf ring_buffer__poll() on the probe events ring
-// buffer.
-// PollEventBuf must be called out of a thread-locked goroutine,
-// hence after InitEventBuf that calls libbpfgo InitRingBuffer().
-// CGO goroutine thread-locked cannot use blocking operations like send
-// to channel. Go runtime locks the goroutine to the thread when receiving
-// the callback from C.
-func (p *Probe) PollEventBuf() {
-	p.EvtBuf.Poll(evtRingBufPollTimeout)
+// PollEventBuf polls the events ring buffer until CloseEventBuf is called,
+// which returns nil, or a poll fails, which returns that error. A poll that
+// times out or is interrupted by a signal is retried. It blocks, so it is
+// meant to run in its own goroutine, after InitEventBuf.
+func (p *Probe) PollEventBuf() error {
+	for {
+		p.evtBufMu.Lock()
+		select {
+		case <-p.evtBufStop:
+			p.evtBufMu.Unlock()
+			return nil
+		default:
+		}
+		_, err := p.EvtBuf.Poll(evtRingBufPollTimeout)
+		p.evtBufMu.Unlock()
+
+		// A timeout returns no error, and a signal interrupting epoll_wait
+		// is not a failure.
+		if err == nil || errors.Is(err, unix.EINTR) {
+			continue
+		}
+		// After stop the error is the callback's ECANCELED.
+		select {
+		case <-p.evtBufStop:
+			return nil
+		default:
+			return errors.Wrapf(err, "error polling ring buffer %s", evtRingBufBPFMapName)
+		}
+	}
 }
 
+// CloseEventBuf stops the poll loop and closes the ring buffer reader. Events
+// still in the ring are discarded; the events channel is left open, so a
+// receiver never observes a close.
 func (p *Probe) CloseEventBuf() {
+	close(p.evtBufStop)
+	p.evtBufMu.Lock()
+	defer p.evtBufMu.Unlock()
 	p.EvtBuf.Close()
 }
 
 // DetachLinks destroys all BPF links, detaching the uprobes so no new events
 // are produced. Links must be explicitly destroyed because AttachUprobeMulti
-// and AttachUprobeWithOpts both return a BPFLink that is the sole owner of the
+// and AttachUprobeOpts both return a Link that is the sole owner of the
 // uprobe attachment - closing the module alone does not detach the probes.
 // It is safe to call more than once; CloseBPFMod calls it as well.
 func (p *Probe) DetachLinks() {
 	for _, link := range p.links {
-		if err := link.Destroy(); err != nil {
-			p.logger.Warn().Err(err).Msg("failed to destroy BPF link")
-		}
+		link.Destroy()
 	}
 	p.links = nil
 }
@@ -392,19 +437,18 @@ func (p *Probe) DetachLinks() {
 // has already stopped.
 func (p *Probe) CloseBPFMod() {
 	p.DetachLinks()
-	if p.bpfMod != nil {
-		p.bpfMod.Close()
-	}
+	// Close is nil-safe and always returns nil.
+	_ = p.bpfMod.Close()
 }
 
 // attachSingleUprobes attaches the probe to each (offset, cookie) pair using
-// bpf_program__attach_uprobe_opts via libbpfgo. This is the path used in
+// bpf_program__attach_uprobe_opts. This is the path used in
 // userspace BPF mode (bpftime), which supports single uprobes via perf_event_open
 // but silently no-ops BPF_TRACE_UPROBE_MULTI.
 func (p *Probe) attachSingleUprobes(exePath string, offsets, cookies []uint64) error {
 	for i, offset := range offsets {
 		cookie := cookies[i]
-		link, err := p.bpfProg.AttachUprobeWithOpts(p.pid, exePath, offset, cookie)
+		link, err := p.bpfProg.AttachUprobeOpts(p.pid, exePath, offset, &libbpf.BpfUprobeOpts{BpfCookie: cookie})
 		if err != nil {
 			return fmt.Errorf("attach uprobe at offset 0x%x cookie 0x%x: %w", offset, cookie, err)
 		}

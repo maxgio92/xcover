@@ -51,13 +51,11 @@ CGO_LDFLAGS = "-lelf -lz $(current_dir)/$(LIBBPFGO)/output/libbpf/libbpf.a" # St
 COMPILE_MODES := dynamic static
 
 .PHONY: $(PROGRAM)
-$(PROGRAM): $(LIBBPFGO)-static $(PROGRAM)/bpf $(PROGRAM)/frontend
+$(PROGRAM): $(PROGRAM)/bpf $(PROGRAM)/frontend
 
 .PHONY: $(PROGRAM)/frontend
 $(PROGRAM)/frontend:
-	CC=gcc \
-	CGO_CFLAGS=$(CGO_CFLAGS) \
-	CGO_LDFLAGS=$(CGO_LDFLAGS) \
+	CGO_ENABLED=0 \
 		GOARCH=$(GOARCH) \
 		go build $(GO_BUILD_FLAGS) -ldflags=${LDFLAGS} -v -o ${PROGRAM} .
 
@@ -72,20 +70,14 @@ $(PROGRAM)-userspace: $(LIBBPFGO)-static $(BPFTIME) $(PROGRAM)/bpf
 
 .PHONY: test
 test: TEST_PATH ?= ./...
-test: $(LIBBPFGO)-static | $(PROGRAM)/bpf
-	CC=gcc \
-	CGO_CFLAGS=$(CGO_CFLAGS) \
-	CGO_LDFLAGS=$(CGO_LDFLAGS) \
-		GOARCH=$(GOARCH) \
+test: | $(PROGRAM)/bpf
+	GOARCH=$(GOARCH) \
 		go test -ldflags=${LDFLAGS} -v $(TEST_PATH) $(GO_TEST_FLAGS)
 
 .PHONY: test-integration
 test-integration: TEST_PATH ?= ./...
-test-integration: $(LIBBPFGO)-static | $(PROGRAM)/bpf
-	CC=gcc \
-	CGO_CFLAGS=$(CGO_CFLAGS) \
-	CGO_LDFLAGS=$(CGO_LDFLAGS) \
-		GOARCH=$(GOARCH) \
+test-integration: | $(PROGRAM)/bpf
+	GOARCH=$(GOARCH) \
 		go test -tags integration -ldflags=${LDFLAGS} -v $(TEST_PATH) $(GO_TEST_FLAGS)
 
 .PHONY: test-e2e
@@ -110,10 +102,7 @@ e2e-fixtures:
 
 .PHONY: docs
 docs:
-	CC=gcc \
-	CGO_CFLAGS=$(CGO_CFLAGS) \
-	CGO_LDFLAGS=$(CGO_LDFLAGS) \
-		GOARCH=$(GOARCH) \
+	GOARCH=$(GOARCH) \
 		go run docs/docs.go
 
 .PHONY: $(PROGRAM)/bpf

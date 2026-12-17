@@ -33,7 +33,7 @@ func (f *countingProbe) Attach(context.Context, string, []uint64, []uint64) erro
 	return nil
 }
 func (f *countingProbe) InitEventBuf(context.Context) (chan []byte, error) { return nil, nil }
-func (f *countingProbe) PollEventBuf()                                     {}
+func (f *countingProbe) PollEventBuf() error                               { return nil }
 func (f *countingProbe) CloseEventBuf()                                    {}
 func (f *countingProbe) CloseBPFMod()                                      {}
 func (f *countingProbe) Drops() (uint64, error)                            { return 0, nil }

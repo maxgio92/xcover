@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,8 +28,12 @@ type fakeProbe struct {
 	initErr   error
 	attachErr error
 	events    chan []byte
-	onDetach  func()
-	drops     uint64
+	// pollErr is what PollEventBuf returns.
+	pollErr error
+	// pollGate, when set, blocks PollEventBuf until it is closed.
+	pollGate chan struct{}
+	onDetach func()
+	drops    uint64
 	// pidFilterErr is what CheckPIDFilter returns.
 	pidFilterErr error
 
@@ -50,10 +55,16 @@ func (p *fakeProbe) Attach(context.Context, string, []uint64, []uint64) error {
 }
 
 func (p *fakeProbe) InitEventBuf(context.Context) (chan []byte, error) { return p.events, nil }
-func (p *fakeProbe) PollEventBuf()                                     {}
 func (p *fakeProbe) CloseEventBuf()                                    {}
 func (p *fakeProbe) CloseBPFMod()                                      { p.modClosed = true }
 func (p *fakeProbe) Drops() (uint64, error)                            { return p.drops, nil }
+
+func (p *fakeProbe) PollEventBuf() error {
+	if p.pollGate != nil {
+		<-p.pollGate
+	}
+	return p.pollErr
+}
 
 func (p *fakeProbe) CheckPIDFilter() error {
 	p.pidFilterCalls++
@@ -284,4 +295,116 @@ func TestRun_WarnsOnThreadPIDFilter(t *testing.T) {
 	require.Equal(t, 1, p.pidFilterCalls)
 	require.Equal(t, 2, strings.Count(logs.String(), "filters uprobe_multi by thread instead of thread group"),
 		"warning must be logged before attach and again before the report:\n%s", logs.String())
+}
+
+// TestRun_PollErrorEndsRun asserts that a ring buffer poll failure ends Run
+// with that error without waiting for cancellation, after the events already
+// buffered were acked, the links detached and the report written.
+func TestRun_PollErrorEndsRun(t *testing.T) {
+	origQuiet := drainQuietPeriod
+	drainQuietPeriod = 10 * time.Millisecond
+	t.Cleanup(func() { drainQuietPeriod = origQuiet })
+
+	origReport := ReportFileName
+	ReportFileName = filepath.Join(t.TempDir(), "report.json")
+	t.Cleanup(func() { ReportFileName = origReport })
+
+	pollErr := errors.New("epoll_wait failed")
+	p := &fakeProbe{events: make(chan []byte, 1), pollErr: pollErr}
+	tracer, _ := newLifecycleTracer(t, p)
+	tracer.report = true
+
+	// Never cancelled by the test: only the poll error can end Run.
+	ctx := t.Context()
+	require.NoError(t, tracer.Init(ctx))
+	p.events <- encodeEvent(t, cookie(lifecycleEntries[0].Offset))
+
+	done := make(chan error, 1)
+	go func() { done <- tracer.Run(ctx) }()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, pollErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after a poll error")
+	}
+
+	require.Equal(t, 1, utils.LenSyncMap(&tracer.ack))
+	require.Equal(t, 1, p.detachCalls)
+	require.FileExists(t, ReportFileName)
+	require.True(t, p.modClosed)
+}
+
+// TestRun_PollErrorDuringDrainEndsRun asserts that a poll failure that only
+// happens after cancellation was observed, while the consumer drains, is
+// still returned by Run: the report it writes is short.
+func TestRun_PollErrorDuringDrainEndsRun(t *testing.T) {
+	// Long enough for the poller goroutine to deliver its error before the
+	// drain ends.
+	origQuiet := drainQuietPeriod
+	drainQuietPeriod = 200 * time.Millisecond
+	t.Cleanup(func() { drainQuietPeriod = origQuiet })
+
+	origReport := ReportFileName
+	ReportFileName = filepath.Join(t.TempDir(), "report.json")
+	t.Cleanup(func() { ReportFileName = origReport })
+
+	pollErr := errors.New("epoll_wait failed")
+	p := &fakeProbe{events: make(chan []byte, 1), pollErr: pollErr, pollGate: make(chan struct{})}
+	// DetachLinks runs once cancellation was observed, so the poll can only
+	// fail inside the drain window.
+	p.onDetach = func() { close(p.pollGate) }
+	tracer, _ := newLifecycleTracer(t, p)
+	tracer.report = true
+
+	ctx, cancel := context.WithCancel(t.Context())
+	require.NoError(t, tracer.Init(ctx))
+	cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- tracer.Run(ctx) }()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, pollErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after context cancellation")
+	}
+
+	require.Equal(t, 1, p.detachCalls)
+	require.FileExists(t, ReportFileName)
+}
+
+// TestProcessEvents_ReturnsOnClosedChannel asserts that processEvents handles
+// what a closed events channel still holds and then returns. Without the
+// closed check every receive yields a nil event at once, so the loop spins
+// and the consumed counter keeps growing.
+func TestProcessEvents_ReturnsOnClosedChannel(t *testing.T) {
+	const buffered = 3
+
+	events := make(chan []byte, buffered)
+	for i := range buffered {
+		events <- encodeEvent(t, cookie(lifecycleEntries[i].Offset))
+	}
+	close(events)
+
+	tracer, _ := newLifecycleTracer(t, &fakeProbe{events: events})
+	require.NoError(t, tracer.Init(t.Context()))
+	t.Cleanup(func() { _ = tracer.hcServer.ShutdownListener() })
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// stop is never closed: only the channel close can end the loop.
+		tracer.processEvents(events, make(chan struct{}))
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("processEvents did not return on a closed events channel")
+	}
+
+	require.Equal(t, uint64(buffered), atomic.LoadUint64(&tracer.consumed))
+	require.Equal(t, buffered, utils.LenSyncMap(&tracer.ack))
 }

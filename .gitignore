@@ -6,3 +6,4 @@ output/*
 *.o
 bpftime-src
 pkg/bpftime/libs
+.cache/

@@ -75,9 +75,8 @@ Build prerequisites:
 - For xcover: Go, gcc for the cgo link, and clang with the libbpf headers
   (`bpf/bpf_helpers.h`) for the BPF object.
 
-The build needs neither the `libbpfgo` submodule nor bpftool: `bpf/vmlinux.h`
-is committed, and bpftool is used only to regenerate it when the file is
-absent.
+The build needs no bpftool, because `bpf/vmlinux.h` is committed. bpftool is
+used only to regenerate it when the file is absent.
 
 The plain `xcover` binary accepts `--userspace-bpf` but fails at startup with
 `xcover was not built with userspace BPF support`; use `xcover-userspace`.

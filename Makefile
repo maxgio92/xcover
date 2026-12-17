@@ -28,16 +28,6 @@ ifdef BPF_DEBUG
 override CFLAGS += -DXCOVER_DEBUG
 endif
 
-# libbpf
-
-BPFTOOL := bpftool
-BPFTOOL_GIT := https://github.com/libbpf/bpftool.git
-
-# libbpfgo
-
-LIBBPFGO_GIT := https://github.com/aquasecurity/libbpfgo.git
-LIBBPFGO := libbpfgo
-
 BPFTIME := bpftime-libs
 
 # frontend
@@ -45,8 +35,6 @@ BPFTIME := bpftime-libs
 LDFLAGS = # ASLR and PIE don't hurt. "-linkmode external -extldflags '-no-pie'"
 GO_BUILD_FLAGS ?= # CI sets this to -cover to collect coverage from the binary and -tags e2etest so the e2e suite can cap the seen_funcs map.
 GO_TEST_FLAGS ?= # CI sets this to -cover plus -args -test.gocoverdir=DIR to collect coverage.
-
-COMPILE_MODES := dynamic static
 
 .PHONY: $(PROGRAM)
 $(PROGRAM): $(PROGRAM)/bpf $(PROGRAM)/frontend
@@ -91,7 +79,7 @@ test-e2e:
 # Build one binary per Go fixture module under e2e/testdata, that is every
 # directory with a go.mod. The C++ fixture compiles in-test. The e2e
 # harness uses the binaries when XCOVER_E2E_FIXTURES points at
-# E2E_FIXTURES_DIR. Needs no cgo and no submodule.
+# E2E_FIXTURES_DIR. Needs no cgo.
 E2E_FIXTURES_DIR ?= /tmp/xcover-e2e-fixtures
 e2e-fixtures:
 	mkdir -p $(E2E_FIXTURES_DIR)
@@ -110,17 +98,6 @@ docs:
 $(PROGRAM)/bpf: $(OUTPUT) $(VMLINUXH)
 	clang $(CFLAGS) -g -O2 -c -target bpf \
 		-o $(OUTPUT)/trace.bpf.o bpf/trace.bpf.c
-
-.PHONY: $(foreach compile_mode,$(COMPILE_MODES),$(LIBBPFGO)-$(compile_mode))
-$(foreach compile_mode,$(COMPILE_MODES),$(LIBBPFGO)-$(compile_mode)):
-	[ -e $(LIBBPFGO)/.git ] || $(git) submodule update --init --recursive
-	make -C $(LIBBPFGO) $@
-
-.PHONY: $(BPFTOOL)
-$(BPFTOOL):
-	$(git) clone --recurse-submodules $(BPFTOOL_GIT) && \
-		make -C $(BPFTOOL)/src && \
-		sudo make -C $(BPFTOOL)/src install-bin
 
 .PHONY: $(VMLINUXH)
 $(VMLINUXH):
@@ -146,7 +123,6 @@ BUILD_IMAGE := ghcr.io/maxgio92/xcover-build@sha256:731f2ca9a5262a9239ad089acd8e
 BUILD_IMAGE_USERSPACE := ghcr.io/maxgio92/xcover-build@sha256:c97795774ad0aa3d9208734bf0b1740a268202c190bffc67fb53a5955b2a269b
 
 define build-in-container
-	$(git) submodule update --init --recursive
 	docker run --rm \
 		--user $(shell id -u):$(shell id -g) \
 		-e GOCACHE=/work/.cache/go-build \
@@ -243,7 +219,6 @@ bpftime-libs:
 .PHONY: clean
 clean: clean-bpftime
 	rm -rf $(OUTPUT)
-	rm -rf $(LIBBPFGO)
 
 .PHONY: clean-bpftime
 clean-bpftime:

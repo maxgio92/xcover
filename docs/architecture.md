@@ -23,7 +23,6 @@ should start with the [README](../README.md).
 | `benchmark/` | Per-call latency benchmark with its own Makefile and C targets. |
 | `demo/` | asciinema demo scripts, one directory per scenario; see `demo/README.md`. |
 | `docs/docs.go` | Generates the CLI reference and `README.md` from `README.md.tpl`. |
-| `libbpfgo/` | Git submodule of libbpfgo. The Go module does not import it; the `libbpfgo-static` and `libbpfgo-dynamic` Makefile targets build it. |
 
 ## Pipeline
 

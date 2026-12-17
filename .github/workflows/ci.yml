@@ -20,8 +20,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -35,29 +33,7 @@ jobs:
             clang \
             llvm \
             libbpf-dev \
-            linux-headers-$(uname -r) \
-            gcc \
-            make \
-            pkg-config \
-            libelf-dev \
-            zlib1g-dev
-
-      - name: Install bpftool and libbpf
-        run: |
-          git clone --depth 1 --branch v7.8.1 --recurse-submodules https://github.com/libbpf/bpftool.git /tmp/bpftool
-          # Install libbpf first to get newer headers
-          cd /tmp/bpftool/libbpf/src
-          sudo make install
-          sudo ldconfig
-          # Then install bpftool
-          cd /tmp/bpftool/src
-          make
-          sudo make install
-
-      - name: Verify bpftool installation
-        run: |
-          which bpftool
-          bpftool version
+            make
 
       - name: Build xcover
         run: make xcover
@@ -68,7 +44,6 @@ jobs:
           file xcover
           ./xcover --help
 
-      # Reuses the cgo toolchain and libbpf built by make xcover.
       - name: Verify generated docs are current
         run: |
           make docs
@@ -86,60 +61,6 @@ jobs:
           path: xcover
           retention-days: 7
 
-  submodule-sync:
-    name: Verify libbpfgo submodule sync
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
-
-      - name: Verify go.mod and submodule reference the same libbpfgo commit
-        run: |
-          gomod_version=$(grep '^\s*github.com/aquasecurity/libbpfgo ' go.mod | awk '{print $2}')
-          submodule_head=$(git -C libbpfgo rev-parse HEAD)
-
-          # Prefer resolving the go.mod version directly as a git ref (tag) in
-          # the submodule: libbpfgo tags embed libbpf's own commit hash in
-          # their name (e.g. v0.11.0-libbpf-1.8-dev-2bbc483), which is NOT
-          # libbpfgo's commit hash, so a tagged version can't be checked by
-          # comparing hash substrings.
-          git -C libbpfgo fetch --tags --quiet origin
-          resolved=$(git -C libbpfgo rev-parse --verify --quiet "${gomod_version}^{commit}" 2>/dev/null) || true
-
-          if [ -n "$resolved" ]; then
-            if [ "$resolved" != "$submodule_head" ]; then
-              echo "libbpfgo submodule and go.mod are out of sync:"
-              echo "  go.mod version '$gomod_version' resolves to commit: $resolved"
-              echo "  submodule is checked out at:                       $submodule_head"
-              echo "Update go.mod or the submodule pointer so both reference the same commit."
-              exit 1
-            fi
-            echo "libbpfgo submodule and go.mod agree: $gomod_version -> $resolved"
-            exit 0
-          fi
-
-          # Fall back to Go's pseudo-version convention (trailing 12-hex
-          # commit hash) for versions with no matching tag in the submodule.
-          gomod_hash=$(echo "$gomod_version" | grep -oE '[0-9a-f]{12}$') || true
-          if [ -z "$gomod_hash" ]; then
-            echo "go.mod version '$gomod_version' does not resolve to a submodule ref and has no trailing 12-char pseudo-version hash; skipping submodule-sync check."
-            exit 0
-          fi
-
-          submodule_hash=$(echo "$submodule_head" | cut -c1-12)
-          if [ "$gomod_hash" != "$submodule_hash" ]; then
-            echo "libbpfgo submodule and go.mod are out of sync:"
-            echo "  go.mod pins commit:          $gomod_hash (from $gomod_version)"
-            echo "  submodule is checked out at: $submodule_hash"
-            echo "Update go.mod (go get github.com/aquasecurity/libbpfgo@<submodule commit>) or the submodule pointer so both reference the same commit."
-            exit 1
-          fi
-
-          echo "libbpfgo submodule and go.mod agree on commit $gomod_hash"
-
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -148,8 +69,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -163,24 +82,9 @@ jobs:
             clang \
             llvm \
             libbpf-dev \
-            linux-headers-$(uname -r) \
             gcc \
-            make \
-            pkg-config \
-            libelf-dev \
-            zlib1g-dev
-
-      - name: Install bpftool and libbpf
-        run: |
-          git clone --depth 1 --branch v7.8.1 --recurse-submodules https://github.com/libbpf/bpftool.git /tmp/bpftool
-          # Install libbpf first to get newer headers
-          cd /tmp/bpftool/libbpf/src
-          sudo make install
-          sudo ldconfig
-          # Then install bpftool
-          cd /tmp/bpftool/src
-          make
-          sudo make install
+            g++ \
+            make
 
       - name: Run tests
         run: |
@@ -194,17 +98,10 @@ jobs:
           path: ${{ runner.temp }}/covdata-unit
           retention-days: 7
 
-      # Runs after make test-integration so libbpfgo/output exists, and uses the
-      # Makefile's CGO env so cgo type-checks against the submodule's libbpf
-      # headers (the ones the binary links) rather than the system headers.
       # The userspace tag is excluded: pkg/bpftime go:embeds the bpftime
       # shared libraries, so vet fails unless make bpftime-libs ran first.
       - name: Vet (default, e2e, e2etest, integration and docs tags)
-        env:
-          CC: gcc
         run: |
-          export CGO_CFLAGS="-I $PWD/libbpfgo/output"
-          export CGO_LDFLAGS="-lelf -lz $PWD/libbpfgo/output/libbpf/libbpf.a"
           go vet ./... && go vet -tags e2e ./e2e/ && go vet -tags e2etest ./... && go vet -tags integration ./pkg/trace/ && go vet -tags docs ./docs/
 
   e2e:
@@ -215,8 +112,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
 
       - name: Show kernel
         run: uname -r
@@ -233,25 +128,8 @@ jobs:
             clang \
             llvm \
             libbpf-dev \
-            linux-headers-$(uname -r) \
-            gcc \
             g++ \
-            make \
-            pkg-config \
-            libelf-dev \
-            zlib1g-dev
-
-      - name: Install bpftool and libbpf
-        run: |
-          git clone --depth 1 --branch v7.8.1 --recurse-submodules https://github.com/libbpf/bpftool.git /tmp/bpftool
-          # Install libbpf first to get newer headers
-          cd /tmp/bpftool/libbpf/src
-          sudo make install
-          sudo ldconfig
-          # Then install bpftool
-          cd /tmp/bpftool/src
-          make
-          sudo make install
+            make
 
       - name: Build xcover with coverage
         run: make xcover GO_BUILD_FLAGS='-cover -tags e2etest'
@@ -338,8 +216,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -352,26 +228,10 @@ jobs:
           sudo apt-get install -y \
             clang \
             llvm \
+            g++ \
             libbpf-dev \
-            linux-headers-$(uname -r) \
-            gcc \
             make \
-            pkg-config \
-            libelf-dev \
-            zlib1g-dev \
             qemu-system-x86
-
-      - name: Install bpftool and libbpf
-        run: |
-          git clone --depth 1 --branch v7.8.1 --recurse-submodules https://github.com/libbpf/bpftool.git /tmp/bpftool
-          # Install libbpf first to get newer headers
-          cd /tmp/bpftool/libbpf/src
-          sudo make install
-          sudo ldconfig
-          # Then install bpftool
-          cd /tmp/bpftool/src
-          make
-          sudo make install
 
       - name: Build xcover
         run: make xcover GO_BUILD_FLAGS='-tags e2etest'
@@ -401,6 +261,8 @@ jobs:
 
       - name: Run e2e tests in VM
         run: |
+          # The single quotes are deliberate: the guest shell expands $PWD.
+          # shellcheck disable=SC2016
           timeout 480 vimto -kernel :${{ matrix.kernel }} exec -- sh -c 'uname -r; id -u; XCOVER_E2E_BIN=$PWD/xcover XCOVER_E2E_REQUIRE=1 XCOVER_E2E_FIXTURES=$PWD/xcover-e2e-fixtures $PWD/xcover-e2e.test -test.v -test.count=1' </dev/null
 
   lint:
@@ -415,32 +277,6 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            clang \
-            llvm \
-            libbpf-dev \
-            linux-headers-$(uname -r) \
-            gcc \
-            make \
-            pkg-config \
-            libelf-dev \
-            zlib1g-dev
-
-      - name: Install bpftool and libbpf
-        run: |
-          git clone --depth 1 --branch v7.8.1 --recurse-submodules https://github.com/libbpf/bpftool.git /tmp/bpftool
-          # Install libbpf first to get newer headers
-          cd /tmp/bpftool/libbpf/src
-          sudo make install
-          sudo ldconfig
-          # Then install bpftool
-          cd /tmp/bpftool/src
-          make
-          sudo make install
 
       - name: Run go fmt
         run: |

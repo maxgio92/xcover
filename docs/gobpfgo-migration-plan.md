@@ -46,8 +46,8 @@ against, so that failure mode disappears structurally. It also means
     dynamically linked `xcover-userspace` and `BPFTIME_GO_SECCOMP` set on
     re-exec. A traced run as an unprivileged user reports hit and missed
     functions correctly.
-  - Still unproven: `make xcover-container-userspace`, whose pinned build
-    image may lack boost or LLVM 18.
+  - `make xcover-container-userspace` builds with the pinned build image,
+    and the binary it produces passes the same traced run.
   - CI on this branch stays partly red until Phase 2: the submodule sync
     job, the vet step's CGO paths, `go-fix.yml`, `release.yml` and
     `.goreleaser.yml` still assume libbpfgo. `CONTRIBUTING.md` still

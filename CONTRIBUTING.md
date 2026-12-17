@@ -6,16 +6,16 @@ change xcover. For how the code fits together read
 
 ## Prerequisites
 
-xcover links libbpf statically from the `libbpfgo` git submodule and embeds a
-BPF object compiled with clang. You need:
+xcover loads its BPF program with a pure Go loader and embeds a BPF object
+compiled with clang. The kernel-mode build needs no cgo. You need:
 
 | Tool | Why | Version used in CI |
 |---|---|---|
 | Go | frontend | `go.mod` toolchain (1.26.x) |
-| gcc, make, pkg-config | cgo and the libbpf build | Ubuntu default |
+| make | runs the build targets | Ubuntu default |
 | clang, llvm | compile `bpf/trace.bpf.c` to BPF bytecode | Ubuntu default |
 | bpftool | dump `bpf/vmlinux.h` from the running kernel's BTF | v7.3.0, built from source |
-| libelf-dev, zlib1g-dev | link-time dependencies of libbpf | Ubuntu default |
+| gcc, pkg-config, libelf-dev, zlib1g-dev | build bpftool and its bundled libbpf from source (see below) | Ubuntu default |
 | libbpf-dev | `bpf/bpf_helpers.h` and `bpf/bpf_core_read.h`, included by `bpf/trace.bpf.c` | Ubuntu default, then overridden (see below) |
 | linux-headers | BPF helper headers | matching `uname -r` |
 | A kernel with BTF | `/sys/kernel/btf/vmlinux` must exist to generate `vmlinux.h` | GitHub `ubuntu-latest` |
@@ -38,10 +38,9 @@ sudo make -C bpftool/libbpf/src install && sudo ldconfig
 make -C bpftool/src && sudo make -C bpftool/src install
 ```
 
-Extra prerequisites for the userspace BPF build (`make xcover-userspace`):
-cmake 3.16+, a C++17 compiler and LLVM 18 (bpftime's JIT). The Makefile looks
-for LLVM 18 through `brew --prefix llvm@18`; on Linux without Homebrew it falls
-back to whatever cmake finds.
+The userspace BPF build (`make xcover-userspace`) has extra prerequisites and
+produces a dynamically linked binary; see
+[docs/userspace-bpf.md](docs/userspace-bpf.md#prerequisites).
 
 If you prefer not to install any of this, `make xcover-container` runs the
 build inside the pinned `ghcr.io/maxgio92/xcover-build` image. It still needs
@@ -64,16 +63,16 @@ move the submodule to the same commit in the same PR.
 
 | Target | What it does |
 |---|---|
-| `make xcover` | Builds libbpf from the submodule, compiles the BPF object, builds the `xcover` binary. Use this first. |
+| `make xcover` | Compiles the BPF object and builds the `xcover` binary. Use this first. |
 | `make xcover/bpf` | Compiles only `bpf/trace.bpf.c` into `pkg/probe/output/trace.bpf.o`. Generates `bpf/vmlinux.h` if missing. |
-| `make xcover/frontend` | Builds only the Go binary. Needs the BPF object and libbpf already built, because the object is embedded with `go:embed`. |
-| `make xcover-userspace` | Clones and builds the pinned bpftime commit, embeds the two shared libraries and builds `xcover-userspace` with `-tags userspace`. |
+| `make xcover/frontend` | Builds only the Go binary. Needs the BPF object already built, because the object is embedded with `go:embed`. |
+| `make xcover-userspace` | Clones and builds the pinned bpftime commit, embeds the two shared libraries and builds the dynamically linked `xcover-userspace` with `-tags userspace` and cgo. |
 | `make bpftime-libs` | Only the bpftime step above. |
 | `make xcover-container`, `make xcover-container-userspace` | Same as `make xcover` / `make xcover-userspace` inside the build image. |
 | `make clean` | Removes build output and the bpftime checkout. It also removes the `libbpfgo` working tree, so run `git submodule update --init --recursive` afterwards. |
 
-Plain `go build` does not work from a fresh checkout: it needs the CGO flags
-set by the Makefile and the embedded BPF object.
+Plain `go build` does not work from a fresh checkout, because it needs the
+embedded BPF object that `make xcover/bpf` compiles.
 
 ## Test
 

@@ -18,19 +18,20 @@
 //
 // # Build note
 //
-// The .so files under libs/ are placeholders. Replace them with libraries
-// built from the bpftime source tree before use:
+// "make bpftime-libs" builds both libraries from the pinned bpftime commit and
+// copies them under libs/, where they are embedded at compile time.
 //
-//	git clone https://github.com/eunomia-bpf/bpftime
-//	cd bpftime && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
-//	cp build/runtime/syscall-server/libbpftime-syscall-server.so \
-//	   <xcover>/pkg/bpftime/libs/bpftime-syscall-server.so
-//	cp build/runtime/agent/libbpftime-agent.so \
-//	   <xcover>/pkg/bpftime/libs/bpftime-agent.so
+// The syscall server serves the loader's raw BPF syscalls by trapping them
+// through seccomp user notification, enabled by BPFTIME_GO_SECCOMP in the
+// re-exec environment. It is injected through LD_PRELOAD, which only the
+// dynamic loader honours, so the binary must be dynamically linked:
+// "make xcover-userspace" builds it with cgo and the external linker.
 package bpftime
 
 import (
+	"debug/elf"
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -49,6 +50,15 @@ const (
 	// that the second invocation does not re-exec again indefinitely.
 	envSentinel = "XCOVER_BPFTIME_LOADED"
 
+	// envGoSeccomp makes the bpftime syscall server trap raw syscalls
+	// through seccomp user notification. The Go BPF loader never calls
+	// libc, so symbol interposition alone does not see its syscalls.
+	envGoSeccomp = "BPFTIME_GO_SECCOMP"
+
+	envLDPreload = "LD_PRELOAD"
+
+	selfExe = "/proc/self/exe"
+
 	syscallServerMemfdName = "bpftime-syscall-server"
 	agentMemfdName         = "bpftime-agent"
 	agentTempPattern       = "bpftime-agent-*.so"
@@ -60,12 +70,17 @@ const (
 // current process with LD_PRELOAD set to /proc/self/fd/<n>.
 //
 // The function is a no-op when the XCOVER_BPFTIME_LOADED sentinel is already
-// set in the environment (i.e. we are in the re-exec'd process).
+// set in the environment (i.e. we are in the re-exec'd process). It fails
+// without re-executing when the running binary is statically linked.
 //
 // Must be called before any BPF operations are performed.
 func EnsureSyscallServer() error {
 	if os.Getenv(envSentinel) == "1" {
 		return nil
+	}
+
+	if err := checkDynamicallyLinked(selfExe); err != nil {
+		return err
 	}
 
 	// Write the library into a memfd. Do NOT set MFD_CLOEXEC so the fd
@@ -80,22 +95,7 @@ func EnsureSyscallServer() error {
 		return fmt.Errorf("bpftime: write syscall-server to memfd: %w", err)
 	}
 
-	ldPreload := fmt.Sprintf("/proc/self/fd/%d", fd)
-
-	// Build the new environment: prepend our lib to LD_PRELOAD, add sentinel.
-	env := os.Environ()
-	newEnv := make([]string, 0, len(env)+2)
-	for _, e := range env {
-		if !strings.HasPrefix(e, "LD_PRELOAD=") {
-			newEnv = append(newEnv, e)
-		} else {
-			// Preserve any existing LD_PRELOAD entries.
-			existing := strings.TrimPrefix(e, "LD_PRELOAD=")
-			ldPreload = ldPreload + ":" + existing
-		}
-	}
-	newEnv = append(newEnv, fmt.Sprintf("LD_PRELOAD=%s", ldPreload))
-	newEnv = append(newEnv, fmt.Sprintf("%s=1", envSentinel))
+	newEnv := reexecEnv(os.Environ(), fmt.Sprintf("/proc/self/fd/%d", fd))
 
 	self, err := os.Executable()
 	if err != nil {
@@ -108,6 +108,52 @@ func EnsureSyscallServer() error {
 	}
 
 	return nil
+}
+
+// reexecEnv returns env with preload placed first in LD_PRELOAD, ahead of any
+// value already there, and with the re-exec sentinel and BPFTIME_GO_SECCOMP
+// each set to 1 exactly once.
+func reexecEnv(env []string, preload string) []string {
+	newEnv := make([]string, 0, len(env)+3)
+	seenPreload := false
+	for _, e := range env {
+		name, value, _ := strings.Cut(e, "=")
+		switch name {
+		case envSentinel, envGoSeccomp:
+		case envLDPreload:
+			// The dynamic loader reads the first entry only.
+			if !seenPreload && value != "" {
+				preload += ":" + value
+			}
+			seenPreload = true
+		default:
+			newEnv = append(newEnv, e)
+		}
+	}
+
+	return append(newEnv,
+		envLDPreload+"="+preload,
+		envSentinel+"=1",
+		envGoSeccomp+"=1",
+	)
+}
+
+// checkDynamicallyLinked returns an error when the ELF executable at path has
+// no program interpreter, that is when it is statically linked.
+func checkDynamicallyLinked(path string) error {
+	f, err := elf.Open(path)
+	if err != nil {
+		return fmt.Errorf("bpftime: inspect %s: %w", path, err)
+	}
+	defer f.Close()
+
+	for _, p := range f.Progs {
+		if p.Type == elf.PT_INTERP {
+			return nil
+		}
+	}
+
+	return errors.New("bpftime: xcover is statically linked, so LD_PRELOAD of the bpftime syscall server is ignored; rebuild with \"make xcover-userspace\"")
 }
 
 // ExtractAgent writes the embedded bpftime agent library to a temporary file

@@ -45,8 +45,6 @@ BPFTIME := bpftime-libs
 LDFLAGS = # ASLR and PIE don't hurt. "-linkmode external -extldflags '-no-pie'"
 GO_BUILD_FLAGS ?= # CI sets this to -cover to collect coverage from the binary and -tags e2etest so the e2e suite can cap the seen_funcs map.
 GO_TEST_FLAGS ?= # CI sets this to -cover plus -args -test.gocoverdir=DIR to collect coverage.
-CGO_CFLAGS = "-I $(current_dir)/$(LIBBPFGO)/output" # Include libbpfgo headers.
-CGO_LDFLAGS = "-lelf -lz $(current_dir)/$(LIBBPFGO)/output/libbpf/libbpf.a" # Statically link to libbpf.
 
 COMPILE_MODES := dynamic static
 
@@ -60,13 +58,16 @@ $(PROGRAM)/frontend:
 		go build $(GO_BUILD_FLAGS) -ldflags=${LDFLAGS} -v -o ${PROGRAM} .
 
 # xcover-userspace: build with bpftime userspace BPF support.
+#
+# The binary must be dynamically linked: the bpftime syscall server is
+# injected through LD_PRELOAD, which the dynamic loader honours and a static
+# binary ignores. cgo plus the external linker yields the dynamic ELF.
 .PHONY: $(PROGRAM)-userspace
-$(PROGRAM)-userspace: $(LIBBPFGO)-static $(BPFTIME) $(PROGRAM)/bpf
+$(PROGRAM)-userspace: $(BPFTIME) $(PROGRAM)/bpf
 	CC=gcc \
-	CGO_CFLAGS=$(CGO_CFLAGS) \
-	CGO_LDFLAGS=$(CGO_LDFLAGS) \
+	CGO_ENABLED=1 \
 		GOARCH=$(GOARCH) \
-		go build $(GO_BUILD_FLAGS) -tags userspace -ldflags=${LDFLAGS} -v -o ${PROGRAM}-userspace .
+		go build $(GO_BUILD_FLAGS) -tags userspace -ldflags='-linkmode=external' -v -o ${PROGRAM}-userspace .
 
 .PHONY: test
 test: TEST_PATH ?= ./...
@@ -123,15 +124,15 @@ $(BPFTOOL):
 
 .PHONY: $(VMLINUXH)
 $(VMLINUXH):
-ifeq ($(wildcard $(bpftool)),)
-	@echo "ERROR: could not find bpftool"
-	@exit 1
-endif
-	@if [ ! -f $(BTFFILE) ]; then \
-		echo "ERROR: kernel does not seem to support BTF"; \
-		exit 1; \
-	fi
 	@if [ ! -f bpf/$(VMLINUXH) ]; then \
+		if [ ! -x "$(bpftool)" ]; then \
+			echo "ERROR: could not find bpftool"; \
+			exit 1; \
+		fi; \
+		if [ ! -f $(BTFFILE) ]; then \
+			echo "ERROR: kernel does not seem to support BTF"; \
+			exit 1; \
+		fi; \
 		echo "INFO: generating $(VMLINUXH) from $(BTFFILE)"; \
 		$(bpftool) btf dump file $(BTFFILE) format c > bpf/$(VMLINUXH); \
 	fi
@@ -169,30 +170,48 @@ xcover-container-userspace:
 # Build the bpftime shared libraries and copy them into the embed directory so
 # that "go build" picks them up when compiling xcover with userspace BPF support.
 #
-# Prerequisites: cmake >= 3.16, a C++17 compiler, libelf, zlib.
+# Prerequisites: cmake >= 3.16, a C++17 compiler, libelf, zlib, LLVM 18,
+# boost.
 
 BPFTIME_GIT      := https://github.com/eunomia-bpf/bpftime.git
-# Pinned to 1226e299b86c (2026-10-29), the first master commit past v0.9.0
-# that carries every fix xcover used to patch in: handler fd bounds checks
-# (#671), link close cascading to the perf event slot (#672) and the bpftool
-# submodule bump for GCC 14 and 6.15+ BTF builds (#673). Pin the next tagged
-# release once upstream cuts one.
-BPFTIME_COMMIT   := 1226e299b86c664b48d86964e23ea5eb9897b4c5
+# Pinned to a master commit whose syscall server traps raw syscalls through
+# seccomp user notification when BPFTIME_GO_SECCOMP is set. xcover loads BPF
+# with a pure Go loader that issues raw syscalls and never calls libc, so
+# libc symbol interposition alone does not see them. No tagged release carries
+# that path (v0.9.0 is the latest tag). The commit also contains the fixes
+# xcover depends on: handler fd bounds checks (#671), link close cascading to
+# the perf event slot (#672) and the bpftool submodule bump for GCC 14 and
+# 6.15+ BTF builds (#673). Pin a tagged release once one carries the seccomp
+# path.
+BPFTIME_COMMIT   := 96a5860fdbc95992cf6250b763e034f6eb7f9efc
 BPFTIME_DIR      := bpftime-src
 BPFTIME_BUILD    := $(BPFTIME_DIR)/build
 BPFTIME_LIBS_DST := pkg/bpftime/libs
-# Prefer brew-installed llvm@18 (compatible with bpftime's LLVM JIT) over any
-# system LLVM. If llvm@18 is not installed, LLVM18_PREFIX is empty and the
-# cmake flags below are omitted, falling back to whatever cmake finds.
-LLVM18_PREFIX    := $(shell brew --prefix llvm@18 2>/dev/null)
+# LLVM 18 is the version compatible with bpftime's LLVM JIT. LLVM18_PREFIX
+# from the environment or the command line wins. Otherwise prefer a
+# brew-installed llvm@18, then the distribution prefix /usr/lib/llvm-18.
+# "brew --prefix" prints a path even for a formula that is not installed,
+# hence the wildcard existence check. If neither exists, LLVM18_PREFIX is
+# empty and the cmake flag below is omitted, falling back to whatever cmake
+# finds.
+ifndef LLVM18_PREFIX
+LLVM18_PREFIX    := $(firstword \
+	$(wildcard $(shell brew --prefix llvm@18 2>/dev/null)) \
+	$(wildcard /usr/lib/llvm-18))
+endif
 
 .PHONY: bpftime-libs
 bpftime-libs:
-	@if [ ! -d $(BPFTIME_DIR) ]; then \
-		$(git) clone --recurse-submodules $(BPFTIME_GIT) $(BPFTIME_DIR); \
+	@set -e; \
+	if [ ! -d $(BPFTIME_DIR) ]; then \
+		$(git) clone $(BPFTIME_GIT) $(BPFTIME_DIR); \
+	fi; \
+	if [ "$$($(git) -C $(BPFTIME_DIR) rev-parse HEAD)" != "$(BPFTIME_COMMIT)" ]; then \
+		$(git) -C $(BPFTIME_DIR) cat-file -e "$(BPFTIME_COMMIT)^{commit}" 2>/dev/null || \
+			$(git) -C $(BPFTIME_DIR) fetch origin; \
 		$(git) -C $(BPFTIME_DIR) checkout $(BPFTIME_COMMIT); \
-		$(git) -C $(BPFTIME_DIR) submodule update --init --recursive; \
-	fi
+	fi; \
+	$(git) -C $(BPFTIME_DIR) submodule update --init --recursive
 	# Build with the system compiler. -include cstdint works around LLVM 18
 	# headers missing it under newer libstdc++; -include sys/syscall.h works
 	# around bpftime relying on transitive __NR_bpf exposure dropped by newer
@@ -206,11 +225,14 @@ bpftime-libs:
 		$(if $(LLVM18_PREFIX),-DLLVM_DIR=$(LLVM18_PREFIX)/lib/cmake/llvm)
 	# Build only the two runtime libraries xcover embeds. This skips the
 	# bpftime-vm CLI, whose vendored libbpf does not compile under GCC 14+.
-	# Prepend llvm@18 (and fallback llvm-config) libdir so bpftool can resolve
-	# libLLVM.so at skel.h generation time.
-	LD_LIBRARY_PATH="$(LLVM18_PREFIX)/lib:$$(llvm-config --libdir 2>/dev/null):$$LD_LIBRARY_PATH" \
-		cmake --build $(BPFTIME_BUILD) --parallel \
-			--target bpftime-syscall-server bpftime-agent
+	# Prepend the LLVM 18 libdir (llvm-config's when LLVM18_PREFIX is empty) so
+	# bpftool can resolve libLLVM.so at skel.h generation time. An empty
+	# LD_LIBRARY_PATH entry means the current directory, so none is emitted.
+	@set -e; \
+	llvm_libdir="$(if $(LLVM18_PREFIX),$(LLVM18_PREFIX)/lib,$$(llvm-config --libdir 2>/dev/null || true))"; \
+	export LD_LIBRARY_PATH="$$llvm_libdir$${llvm_libdir:+$${LD_LIBRARY_PATH:+:}}$$LD_LIBRARY_PATH"; \
+	cmake --build $(BPFTIME_BUILD) --parallel \
+		--target bpftime-syscall-server bpftime-agent
 	mkdir -p $(BPFTIME_LIBS_DST)
 	cp $(BPFTIME_BUILD)/runtime/syscall-server/libbpftime-syscall-server.so \
 		$(BPFTIME_LIBS_DST)/bpftime-syscall-server.so
@@ -222,7 +244,6 @@ bpftime-libs:
 clean: clean-bpftime
 	rm -rf $(OUTPUT)
 	rm -rf $(LIBBPFGO)
-	rm -f bpf/$(VMLINUXH)
 
 .PHONY: clean-bpftime
 clean-bpftime:

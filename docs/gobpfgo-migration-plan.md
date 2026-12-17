@@ -47,16 +47,21 @@ against, so that failure mode disappears structurally. It also means
     re-exec. A traced run as an unprivileged user reports hit and missed
     functions correctly.
   - `make xcover-container-userspace` builds with the pinned build image,
-    and the binary it produces passes the same traced run.
-  - CI on this branch stays partly red until Phase 2: the submodule sync
-    job, the vet step's CGO paths, `go-fix.yml`, `release.yml` and
-    `.goreleaser.yml` still assume libbpfgo. `CONTRIBUTING.md` still
-    describes the submodule and bpftool as build requirements.
-- [ ] **Phase 2: rip out the CGo/libbpf build chain** (Makefile
-  `libbpfgo-static` target, the `libbpfgo` git submodule, the cgo
-  dependencies and libbpf install in every `ci.yml` job, `go-fix.yml`'s
-  equivalent). clang stays, because the BPF object is still compiled from
-  C. NOT STARTED, gated on Phase 1, including the bpftime gate below.
+    and the binary it produces passes the same traced run.- [x] **Phase 2: remove the libbpfgo build chain.** DONE (issue 267).
+  - Gone: the `libbpfgo` submodule, the `libbpfgo-static` and
+    `libbpfgo-dynamic` targets, the bpftool and libbpf source installs and
+    the submodule sync job in `ci.yml`, and the libbpfgo steps in
+    `go-fix.yml`, `release.yml` and `.goreleaser.yml`. The release builds
+    both architectures with `CGO_ENABLED=0`.
+  - Kept: clang, because the BPF object is still compiled from C, and the
+    distribution's `libbpf-dev` for its headers. `bpf/trace.bpf.c` compiles
+    against libbpf 1.3.0 on Ubuntu 24.04.
+  - Proven locally: `actionlint`, a fresh tree without submodules (build,
+    unit suites, e2e as root), `goreleaser check` and a snapshot build for
+    amd64 and arm64.
+  - Not proven: the workflows themselves. They trigger only on pull
+    requests to `main` and pushes to `main`, so they have never run on this
+    branch.
 - [ ] **Phase 3 — bench and compare** against the existing benchmark
   suite (the one behind the ~1.2µs/call number used in the OpenSouthCode
   2026 talk — see `docs/talks/opensouthcode-2026/`). NOT STARTED.

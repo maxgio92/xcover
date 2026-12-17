@@ -38,11 +38,20 @@ against, so that failure mode disappears structurally. It also means
   differences the compiler caught. Verified by actually compiling the
   ported API surface in an isolated throwaway Go module — not just
   reading gobpfgo's docs/source.
-- [ ] **Phase 1 — port `pkg/probe/probe.go` for real, test on real hardware.**
-  NOT STARTED. Needs a machine with root + eBPF support (kernel 6.6+,
-  `CONFIG_DEBUG_INFO_BTF=y`) — this was not available in the sandbox that
-  did Phase 0, so the kernel-side attach/ring-buffer round trip is
-  **unverified**, only the Go-level API wiring is confirmed to compile.
+- [x] **Phase 1: port `pkg/probe` and test on real hardware.** DONE on
+  kernel 6.18 with root (issues 264, 265 and 266).
+  - Kernel mode: `pkg/probe` uses gobpfgo v0.2.0 and the build needs no
+    cgo. The e2e suite passes as root with the `e2etest` binary.
+  - Userspace mode: the bpftime gate passed with bpftime 96a5860, a
+    dynamically linked `xcover-userspace` and `BPFTIME_GO_SECCOMP` set on
+    re-exec. A traced run as an unprivileged user reports hit and missed
+    functions correctly.
+  - Still unproven: `make xcover-container-userspace`, whose pinned build
+    image may lack boost or LLVM 18.
+  - CI on this branch stays partly red until Phase 2: the submodule sync
+    job, the vet step's CGO paths, `go-fix.yml`, `release.yml` and
+    `.goreleaser.yml` still assume libbpfgo. `CONTRIBUTING.md` still
+    describes the submodule and bpftool as build requirements.
 - [ ] **Phase 2: rip out the CGo/libbpf build chain** (Makefile
   `libbpfgo-static` target, the `libbpfgo` git submodule, the cgo
   dependencies and libbpf install in every `ci.yml` job, `go-fix.yml`'s

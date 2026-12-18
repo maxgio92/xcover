@@ -62,9 +62,14 @@ against, so that failure mode disappears structurally. It also means
   - Not proven: the workflows themselves. They trigger only on pull
     requests to `main` and pushes to `main`, so they have never run on this
     branch.
-- [ ] **Phase 3 — bench and compare** against the existing benchmark
-  suite (the one behind the ~1.2µs/call number used in the OpenSouthCode
-  2026 talk — see `docs/talks/opensouthcode-2026/`). NOT STARTED.
+- [x] **Phase 3: bench and compare.** DONE. `main` at 19c81b6 (libbpfgo)
+  against this branch at b145098 (gobpfgo), on one host, with interleaved
+  runs and `benchstat` on `ns/call`. See "Phase 3 results" below.
+  - Kernel mode: no significant difference in any scenario, and none in
+    startup cost.
+  - Userspace mode: the miss scenario is 69% slower on this branch. The
+    two sides differ in bpftime commit and interception path as well as in
+    loader, so the loader alone does not explain it.
 - [ ] **Phase 4 — land it.** One squash PR, not incremental. NOT STARTED.
   **Do not open this PR without explicit user approval** — user
   (Massimiliano) was explicit that everything stays on this dev branch
@@ -160,6 +165,65 @@ grep -rln "aquasecurity/libbpfgo" --include="*.go" .
   needs nothing but `setup-go`)
 - The `Verify libbpfgo submodule sync` CI job entirely (no submodule left to
   sync)
+
+## Phase 3 results
+
+Host: 8 vCPU KVM guest, Intel Xeon Platinum 8581C, kernel 6.18.60, Go
+1.27.3. The guest is shared, and its 1 minute load was between 3.5 and 11.5
+during the runs. Each round ran `main` and then this branch, so both sides
+saw the same noise. Values are medians with their spread; `~` means no
+significant difference.
+
+Kernel mode, `make -C benchmark bench-kernel N=100 COUNT=5`, 6 rounds, 30
+samples per side:
+
+| Scenario | main (libbpfgo) | branch (gobpfgo) | Delta |
+|---|---|---|---|
+| Baseline | 2.215 ns ±22% | 2.350 ns ±9% | ~ (p=0.525) |
+| Idle | 2.300 ns ±6% | 2.265 ns ±7% | ~ (p=0.723) |
+| Hit | 5.534 µs ±16% | 5.803 µs ±53% | ~ (p=0.197) |
+| Miss | 7.694 µs ±2% | 7.651 µs ±3% | ~ (p=0.865) |
+
+Kernel mode, `N=10000`, 3 rounds, 15 samples per side:
+
+| Scenario | main (libbpfgo) | branch (gobpfgo) | Delta |
+|---|---|---|---|
+| Baseline | 2.180 ns ±34% | 2.180 ns ±17% | ~ (p=0.798) |
+| Idle | 2.530 ns ±11% | 2.210 ns ±24% | ~ (p=0.436) |
+| Hit | 5.157 µs ±15% | 5.854 µs ±65% | ~ (p=0.061) |
+| Miss | 7.532 µs ±3% | 7.898 µs ±89% | ~ (p=0.250) |
+
+A few outlier samples cause the wide spreads on the branch side. The hit
+scenario at `N=10000` is the closest to significance and deserves a rerun on
+a quiet host before anyone calls it equal.
+
+Userspace mode, `make -C benchmark bench-userspace N=100 COUNT=5`, 3
+rounds, 15 samples per side:
+
+| Scenario | main (bpftime 1226e299) | branch (bpftime 96a5860) | Delta |
+|---|---|---|---|
+| Baseline | 1.610 ns ±9% | 2.400 ns ±21% | +49.07% (p=0.000) |
+| Idle | 1.950 ns ±20% | 2.030 ns ±24% | ~ (p=0.660) |
+| Hit | 268.7 ns ±3% | 312.0 ns ±28% | ~ (p=0.367) |
+| Miss | 1.060 µs ±12% | 1.789 µs ±6% | +68.77% (p=0.000) |
+
+The userspace sides differ in three ways at once: the loader, the bpftime
+commit, and the interception path (libc symbol interposition on `main`,
+seccomp user notification here). The miss slowdown cannot be assigned to
+one of them from these runs. The baseline scenario attaches no probe, so its
+shift is not a loader effect, and its cause is unknown.
+
+Startup cost in kernel mode, 10000 probes on the miss target:
+
+| Measurement | main | branch | Delta |
+|---|---|---|---|
+| `xcover run --detach` through `xcover wait`, with sudo (n=12) | 61.4 ms ±15% | 57.5 ms ±13% | ~ (p=0.219) |
+| exec of `xcover run` to the readiness byte on the socket (n=15) | 36.3 ms ±29% | 38.6 ms ±11% | ~ (p=0.567) |
+
+Two notes on the suite itself. The hit and idle targets hardcode 10000
+calls, so `N` only sets the miss function count. The kernel hit path measured
+about 5.5 µs per call on this host, against the 1.15 µs in the benchmark
+Makefile's comment, which came from other hardware.
 
 ## Context for whoever picks this up
 

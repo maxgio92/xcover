@@ -7,6 +7,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -357,15 +358,24 @@ func kernelRelease() string {
 // attachProbe attaches the probe to every tracee function in uprobe_multi
 // sized batches and returns the first batch failure; links created by earlier
 // batches are left for CloseBPFMod to destroy.
+//
+// The probe receives the executable as an absolute path: the loader searches
+// PATH for a name without a slash on the single uprobe path, so a bare name
+// would not mean the file in the current directory.
 func (t *UserTracer) attachProbe(ctx context.Context) error {
 	batchSize := bpfUprobeMultiAttachMaxOffsets
+
+	exePath, err := filepath.Abs(t.tracee.exePath)
+	if err != nil {
+		return errors.Wrapf(err, "error resolving the absolute path of %s", t.tracee.exePath)
+	}
 
 	offsets, cookies := t.tracee.GetFuncProbes()
 
 	for i := 0; i < len(offsets); i += batchSize {
 		end := min(i+batchSize, len(offsets))
 
-		if err := t.probe.Attach(ctx, t.tracee.exePath, offsets[i:end], cookies[i:end]); err != nil {
+		if err := t.probe.Attach(ctx, exePath, offsets[i:end], cookies[i:end]); err != nil {
 			return errors.Wrap(err, "error attaching probe")
 		}
 	}

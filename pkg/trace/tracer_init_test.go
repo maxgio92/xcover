@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -238,6 +239,43 @@ func TestCheckPIDFilter(t *testing.T) {
 			tracer.warnPIDFilter()
 			require.Equal(t, tt.wantCalls, p.pidFilterCalls)
 			assertPIDFilterWarning()
+		})
+	}
+}
+
+// pathProbe records the executable path of every Attach call.
+type pathProbe struct {
+	countingProbe
+	paths []string
+}
+
+func (f *pathProbe) Attach(_ context.Context, exePath string, _, _ []uint64) error {
+	f.paths = append(f.paths, exePath)
+	return nil
+}
+
+// TestAttachProbe_AbsoluteExePath asserts that the probe gets an absolute
+// path for every form of --path, while the tracee keeps the path as given for
+// the report.
+func TestAttachProbe_AbsoluteExePath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	// Getwd may differ from dir by a symlink, and Abs joins with Getwd.
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+
+	abs := filepath.Join(wd, "demo-app")
+	for _, exePath := range []string{"demo-app", "./demo-app", abs} {
+		t.Run(exePath, func(t *testing.T) {
+			tracee := NewUserTracee(WithTraceeExePath(exePath), WithTraceeLogger(zerolog.Nop()))
+			tracee.funcs = map[cookie]funcInfo{1: {name: "main", offset: 0x1000}}
+			probe := &pathProbe{}
+			tracer := NewUserTracer(WithTracerLogger(zerolog.Nop()), WithTracerTracee(tracee))
+			tracer.probe = probe
+
+			require.NoError(t, tracer.attachProbe(t.Context()))
+			require.Equal(t, []string{abs}, probe.paths)
+			require.Equal(t, exePath, tracee.exePath)
 		})
 	}
 }

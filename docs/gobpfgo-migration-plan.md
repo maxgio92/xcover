@@ -69,7 +69,8 @@ against, so that failure mode disappears structurally. It also means
     startup cost.
   - Userspace mode: the miss scenario is 69% slower on this branch. The
     two sides differ in bpftime commit and interception path as well as in
-    loader, so the loader alone does not explain it.
+    loader. A later run assigns most of it to the bpftime commit and to the
+    benchmark harness, and about 25% per call at N=10000 to the loader.
 - [ ] **Phase 4 — land it.** One squash PR, not incremental. NOT STARTED.
   **Do not open this PR without explicit user approval** — user
   (Massimiliano) was explicit that everything stays on this dev branch
@@ -212,6 +213,34 @@ commit, and the interception path (libc symbol interposition on `main`,
 seccomp user notification here). The miss slowdown cannot be assigned to
 one of them from these runs. The baseline scenario attaches no probe, so its
 shift is not a loader effect, and its cause is unknown.
+
+A later run on a quiet host (load below 3) split the miss slowdown into three
+causes. The baseline shift did not reproduce there (1.290 ns against 1.265 ns,
+p=0.357), and the hit path was 16% faster on this branch.
+
+| Miss measurement | main (1226e299) | main loader with bpftime 96a5860 | branch |
+|---|---|---|---|
+| Benchmark harness, N=100, n=20 | 852.6 ns ±6% | not run | 1183 ns ±16% |
+| Tracer as a separate process, N=100, n=20 | 611.5 ns ±7% | 825.8 ns ±5% | 822.4 ns ±3% |
+| Tracer as a separate process, N=10000, n=8 | 1.360 µs ±11% | 1.398 µs ±13% | 1.701 µs |
+| Same, loader paused during the run, n=6 | not run | 1.295 µs | 1.341 µs |
+
+- bpftime 96a5860 makes the agent read `/proc/self/maps` on the first probe
+  hit, which adds about 20 µs once per traced process. Commit 1226e299 makes
+  no system call in the timed loop. The cost shows as 200 ns per call at
+  N=100 and disappears at N=10000, and the libbpfgo loader pays it as well.
+- The benchmark starts the tracee as a child of the loader, so the tracee
+  inherits the seccomp filter that `BPFTIME_GO_SECCOMP` installs. The
+  `openat` and `close` calls of that first hit then wait for the loader to
+  answer, which costs more as host load grows. A tracee started by the user
+  is not a child of the loader and does not pay this.
+- At N=10000 the branch is about 25% slower per call while its loader runs,
+  and it matches `main` when the loader is paused. The loader therefore slows
+  the tracee by reading the ring buffer during the run. The step that makes
+  the gobpfgo reader more active than the libbpfgo one is not identified.
+
+One branch sample at N=10000 reported 15.86 ns per call, which means the
+probes did not fire in that run although `xcover wait` had returned.
 
 Startup cost in kernel mode, 10000 probes on the miss target:
 

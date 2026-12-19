@@ -249,8 +249,8 @@ p=0.357), and the hit path was 16% faster on this branch.
   measured 1.295 µs against 1.458 µs without it (-11.15%, p=0.005, n=12),
   level with the libbpfgo loader on the same bpftime (1.242 µs, p=0.443), and
   the idle loader cost stayed the same (about 2000 context switches per
-  second). A rerun of the committed code on a host with a load of 9 measured
-  1.727 µs against 1.792 µs (p=0.114, n=12), which is inside the noise. A
+  second). A rerun of the committed code on a host with a load of 1 to 3
+  measured 1.227 µs against 1.427 µs (-14.05%, p=0.000, n=15). A
   variant that read the ring on a 1 ms timer with `Consume` gave the same
   gain but tripled the idle CPU cost, because the Go runtime's timer sleep
   also goes through the seccomp filter.

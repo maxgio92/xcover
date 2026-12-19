@@ -236,8 +236,18 @@ p=0.357), and the hit path was 16% faster on this branch.
   is not a child of the loader and does not pay this.
 - At N=10000 the branch is about 25% slower per call while its loader runs,
   and it matches `main` when the loader is paused. The loader therefore slows
-  the tracee by reading the ring buffer during the run. The step that makes
-  the gobpfgo reader more active than the libbpfgo one is not identified.
+  the tracee by reading the ring buffer during the run. bpftime answers the
+  reader's `epoll_wait` as soon as the ring holds one record. With libbpfgo
+  that call returns in the calling thread, so the reader drains the ring and
+  then sleeps for 1 ms. With gobpfgo each call is a seccomp round trip between
+  two loader threads, during which new records arrive, so the reader never
+  sleeps and keeps touching the cache lines that the tracee writes. The
+  loader made about 4 times more context switches during the run (6500
+  against 1700). Pinning the loader and the tracee to separate cores did not
+  close the gap. A throwaway build that sleeps 1 ms after each poll that
+  returned records measured 1.283 µs against 1.559 µs for this branch
+  (-17.65%, p=0.002, n=10), level with the libbpfgo loader on the same bpftime
+  (1.398 µs, p=0.436).
 
 One branch sample at N=10000 reported 15.86 ns per call, which means the
 probes did not fire in that run although `xcover wait` had returned.

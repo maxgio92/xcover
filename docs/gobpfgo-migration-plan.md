@@ -244,10 +244,16 @@ p=0.357), and the hit path was 16% faster on this branch.
   sleeps and keeps touching the cache lines that the tracee writes. The
   loader made about 4 times more context switches during the run (6500
   against 1700). Pinning the loader and the tracee to separate cores did not
-  close the gap. A throwaway build that sleeps 1 ms after each poll that
-  returned records measured 1.283 µs against 1.559 µs for this branch
-  (-17.65%, p=0.002, n=10), level with the libbpfgo loader on the same bpftime
-  (1.398 µs, p=0.436).
+  close the gap. The reader now pauses 1 ms after a poll that returned
+  records, in userspace mode only. On a host with a load of 2 to 5 that pause
+  measured 1.295 µs against 1.458 µs without it (-11.15%, p=0.005, n=12),
+  level with the libbpfgo loader on the same bpftime (1.242 µs, p=0.443), and
+  the idle loader cost stayed the same (about 2000 context switches per
+  second). A rerun of the committed code on a host with a load of 9 measured
+  1.727 µs against 1.792 µs (p=0.114, n=12), which is inside the noise. A
+  variant that read the ring on a 1 ms timer with `Consume` gave the same
+  gain but tripled the idle CPU cost, because the Go runtime's timer sleep
+  also goes through the seccomp filter.
 
 One branch sample at N=10000 reported 15.86 ns per call, which means the
 probes did not fire in that run although `xcover wait` had returned.

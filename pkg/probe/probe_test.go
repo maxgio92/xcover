@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gobpfgo/gobpfgo/bpf"
 	"github.com/gobpfgo/gobpfgo/libbpf"
@@ -263,5 +265,147 @@ func TestLoadError(t *testing.T) {
 			require.Equal(t, tt.wantHint, errors.Is(err, unix.ENOMEM))
 			require.ErrorIs(t, err, tt.errno)
 		})
+	}
+}
+
+// fakeEvtBuf is a ring buffer whose Poll returns scripted results. onPoll
+// runs on every call with the number of calls made so far.
+type fakeEvtBuf struct {
+	polls  int
+	result func(poll int) (int, error)
+	onPoll func(poll int)
+}
+
+func (f *fakeEvtBuf) Poll(int) (int, error) {
+	f.polls++
+	if f.onPoll != nil {
+		f.onPoll(f.polls)
+	}
+	if f.result == nil {
+		return 0, nil
+	}
+	return f.result(f.polls)
+}
+
+// newEvtBufProbe returns a probe whose poll loop the tests drive with a
+// fakeEvtBuf. EvtBuf stays nil, which CloseEventBuf accepts.
+func newEvtBufProbe(t *testing.T, opts ...Option) *Probe {
+	t.Helper()
+	p := NewProbe(opts...)
+	p.evtBufStop = make(chan struct{})
+	return p
+}
+
+// TestPollEventBufPause pins when the poll loop pauses: only in userspace
+// mode, and only after a poll that returned records.
+func TestPollEventBufPause(t *testing.T) {
+	records := func(int) (int, error) { return 1, nil }
+
+	t.Run("kernel mode never pauses", func(t *testing.T) {
+		// Paused, these polls would take over a second; unpaused they take
+		// microseconds, so the bound is loose.
+		const polls = 1000
+		p := newEvtBufProbe(t)
+		rb := &fakeEvtBuf{result: records, onPoll: func(poll int) {
+			if poll == polls {
+				close(p.evtBufStop)
+			}
+		}}
+
+		start := time.Now()
+		require.NoError(t, p.pollEventBuf(rb))
+		require.Less(t, time.Since(start), polls*evtRingBufPollPause/2)
+		require.Equal(t, polls, rb.polls)
+	})
+
+	t.Run("userspace mode pauses after a poll that returned records", func(t *testing.T) {
+		const polls = 20
+		p := newEvtBufProbe(t, WithUserspaceBPF())
+		rb := &fakeEvtBuf{result: records, onPoll: func(poll int) {
+			if poll == polls {
+				close(p.evtBufStop)
+			}
+		}}
+
+		start := time.Now()
+		require.NoError(t, p.pollEventBuf(rb))
+		// The last poll's pause ends on stop, so only the ones before count.
+		require.GreaterOrEqual(t, time.Since(start), (polls-1)*evtRingBufPollPause)
+		require.Equal(t, polls, rb.polls)
+	})
+
+	t.Run("userspace mode does not pause after an empty poll", func(t *testing.T) {
+		// Paused, these polls would take over a second.
+		const polls = 1000
+		p := newEvtBufProbe(t, WithUserspaceBPF())
+		rb := &fakeEvtBuf{onPoll: func(poll int) {
+			if poll == polls {
+				close(p.evtBufStop)
+			}
+		}}
+
+		start := time.Now()
+		require.NoError(t, p.pollEventBuf(rb))
+		require.Less(t, time.Since(start), polls*evtRingBufPollPause/2)
+		require.Equal(t, polls, rb.polls)
+	})
+}
+
+// TestPollEventBufStop checks that CloseEventBuf ends the poll loop from the
+// userspace mode pause, and that the ECANCELED a callback returns once
+// stopped is a clean stop.
+func TestPollEventBufStop(t *testing.T) {
+	t.Run("close during the userspace pause", func(t *testing.T) {
+		p := newEvtBufProbe(t, WithUserspaceBPF())
+		polled := make(chan struct{})
+		var once sync.Once
+		rb := &fakeEvtBuf{
+			result: func(int) (int, error) { return 1, nil },
+			onPoll: func(int) { once.Do(func() { close(polled) }) },
+		}
+
+		done := make(chan error, 1)
+		go func() { done <- p.pollEventBuf(rb) }()
+		<-polled
+		p.CloseEventBuf()
+
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("poll loop did not return after CloseEventBuf")
+		}
+	})
+
+	t.Run("callback cancelled by stop", func(t *testing.T) {
+		for _, opts := range [][]Option{nil, {WithUserspaceBPF()}} {
+			p := newEvtBufProbe(t, opts...)
+			rb := &fakeEvtBuf{result: func(int) (int, error) {
+				close(p.evtBufStop)
+				return 0, &libbpf.Error{Op: "ring_buffer__poll", Errno: unix.ECANCELED}
+			}}
+
+			require.NoError(t, p.pollEventBuf(rb))
+			require.Equal(t, 1, rb.polls)
+		}
+	})
+}
+
+// TestPollEventBufError checks that a poll interrupted by a signal is retried
+// and that any other poll error is returned.
+func TestPollEventBufError(t *testing.T) {
+	for _, opts := range [][]Option{nil, {WithUserspaceBPF()}} {
+		p := newEvtBufProbe(t, opts...)
+		rb := &fakeEvtBuf{result: func(poll int) (int, error) {
+			if poll < 3 {
+				return 0, &libbpf.Error{Op: "ring_buffer__poll", Errno: unix.EINTR}
+			}
+			return 0, &libbpf.Error{Op: "ring_buffer__poll", Errno: unix.EINVAL}
+		}}
+
+		err := p.pollEventBuf(rb)
+		require.ErrorIs(t, err, unix.EINVAL)
+		require.ErrorContains(t, err, "error polling ring buffer events")
+		require.Equal(t, 3, rb.polls)
 	}
 }

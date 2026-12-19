@@ -157,8 +157,12 @@ exit. The program only fires on function entry; there is no return probe.
 the object is built with `XCOVER_DEBUG`, which `make xcover BPF_DEBUG=1` adds.
 
 Userspace polls the ring buffer with a 60 ms timeout into a channel of 4096
-events. A single consumer goroutine (`processEvents`) receives from that channel
-and `handleEvent` decodes the cookie and stores it in the `ack` map.
+events. With `--userspace-bpf` it pauses 1 ms after a poll that returned
+records, because under bpftime each `epoll_wait` is a seccomp round trip that
+returns as soon as one record is in the ring, so the reader would otherwise
+never sleep while records arrive. A single consumer goroutine (`processEvents`)
+receives from that channel and `handleEvent` decodes the cookie and stores it
+in the `ack` map.
 
 ### 7. Report
 

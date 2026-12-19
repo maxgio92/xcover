@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gobpfgo/gobpfgo/bpf"
 	"github.com/gobpfgo/gobpfgo/libbpf"
@@ -28,8 +29,12 @@ const (
 	EventsChBufSize       = 4096
 	evtRingBufBPFMapName  = "events"
 	evtRingBufPollTimeout = 60
-	seenFuncsBPFMapName   = "seen_funcs"
-	dropsBPFMapName       = "drops"
+	// evtRingBufPollPause lets records batch after a non-empty userspace mode
+	// poll: under bpftime epoll_wait is a seccomp round trip that returns at
+	// the first record, so without it the reader never sleeps while they arrive.
+	evtRingBufPollPause = time.Millisecond
+	seenFuncsBPFMapName = "seen_funcs"
+	dropsBPFMapName     = "drops"
 
 	// maxRingBufSize is the largest events ring buffer the kernel accepts:
 	// max_entries is a __u32 that must be a power of two.
@@ -379,11 +384,21 @@ func (p *Probe) InitEventBuf(_ context.Context) (chan []byte, error) {
 	return events, nil
 }
 
+// evtBufPoller is the part of *bpf.RingBuffer the poll loop uses.
+type evtBufPoller interface {
+	Poll(timeoutMS int) (int, error)
+}
+
 // PollEventBuf polls the events ring buffer until CloseEventBuf is called,
 // which returns nil, or a poll fails, which returns that error. A poll that
-// times out or is interrupted by a signal is retried. It blocks, so it is
-// meant to run in its own goroutine, after InitEventBuf.
+// times out or is interrupted by a signal is retried. In userspace mode it
+// waits evtRingBufPollPause after a poll that returned records. It blocks, so
+// it is meant to run in its own goroutine, after InitEventBuf.
 func (p *Probe) PollEventBuf() error {
+	return p.pollEventBuf(p.EvtBuf)
+}
+
+func (p *Probe) pollEventBuf(rb evtBufPoller) error {
 	for {
 		p.evtBufMu.Lock()
 		select {
@@ -392,9 +407,19 @@ func (p *Probe) PollEventBuf() error {
 			return nil
 		default:
 		}
-		_, err := p.EvtBuf.Poll(evtRingBufPollTimeout)
+		n, err := rb.Poll(evtRingBufPollTimeout)
 		p.evtBufMu.Unlock()
 
+		if p.userspaceBPF && err == nil && n > 0 {
+			pause := time.NewTimer(evtRingBufPollPause)
+			select {
+			case <-p.evtBufStop:
+				pause.Stop()
+				return nil
+			case <-pause.C:
+			}
+			continue
+		}
 		// A timeout returns no error, and a signal interrupting epoll_wait
 		// is not a failure.
 		if err == nil || errors.Is(err, unix.EINTR) {

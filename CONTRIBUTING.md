@@ -85,6 +85,11 @@ The e2e harness skips when `XCOVER_E2E_BIN` is unset, when stale
 sudo env XCOVER_E2E_BIN="$PWD/xcover" XCOVER_E2E_REQUIRE=1 /tmp/xcover-e2e.test -test.v
 ```
 
+`make test-e2e-userspace` runs the userspace BPF tests as the current user,
+without root, against an existing `./xcover-userspace` (see
+[docs/userspace-bpf.md](docs/userspace-bpf.md) for the build). The other e2e
+recipes skip those tests, because they do not set `XCOVER_E2E_USERSPACE_BIN`.
+
 Any xcover error past the preconditions, including a denied BPF load, fails
 the test. A green run without root and without the variable proves little;
 check for `SKIP` lines.

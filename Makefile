@@ -75,6 +75,19 @@ test-e2e:
 	XCOVER_E2E_BIN=$(current_dir)/$(PROGRAM) \
 		go test -count=1 -tags e2e -v $(TEST_PATH)
 
+.PHONY: test-e2e-userspace
+# Run the userspace BPF e2e tests against an existing $(PROGRAM)-userspace,
+# as the current user. It does not build the binary, which needs bpftime.
+test-e2e-userspace: TEST_PATH ?= ./e2e
+test-e2e-userspace:
+	@if [ ! -x $(current_dir)/$(PROGRAM)-userspace ]; then \
+		echo "ERROR: $(current_dir)/$(PROGRAM)-userspace not found; run: make $(PROGRAM)-userspace"; \
+		exit 1; \
+	fi
+	XCOVER_E2E_USERSPACE_BIN=$(current_dir)/$(PROGRAM)-userspace \
+	XCOVER_E2E_USERSPACE_REQUIRE=1 \
+		go test -count=1 -tags e2e -v -run '^TestUserspace' $(TEST_PATH)
+
 .PHONY: e2e-fixtures
 # Build one binary per Go fixture module under e2e/testdata, that is every
 # directory with a go.mod. The C++ fixture compiles in-test. The e2e

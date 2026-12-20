@@ -233,7 +233,10 @@ p=0.357), and the hit path was 16% faster on this branch.
   inherits the seccomp filter that `BPFTIME_GO_SECCOMP` installs. The
   `openat` and `close` calls of that first hit then wait for the loader to
   answer, which costs more as host load grows. A tracee started by the user
-  is not a child of the loader and does not pay this.
+  is not a child of the loader and does not pay this. The benchmark now runs
+  the loader in a child process of its own, so the targets are its siblings
+  and carry no filter. On a quiet host the miss scenario at N=100 then
+  measured 989.2 ns against 1129 ns (p=0.079, n=15).
 - At N=10000 the branch is about 25% slower per call while its loader runs,
   and it matches `main` when the loader is paused. The loader therefore slows
   the tracee by reading the ring buffer during the run. bpftime answers the

@@ -3,13 +3,17 @@
 package benchmark
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +28,26 @@ const (
 	// Userspace attach via bpftime SHM negotiation needs a longer warmup
 	// than kernel uprobes.
 	tracerWarmupUserspace = 1 * time.Second
+
+	// envLoader selects the loader mode of the test binary, see startLoader.
+	envLoader = "XCOVER_BENCH_LOADER"
+
+	// Set by bpftime.EnsureSyscallServer in the process it re-executes.
+	envSyscallServerLoaded = "XCOVER_BPFTIME_LOADED"
+	envGoSeccomp           = "BPFTIME_GO_SECCOMP"
+
+	// loaderReadyLine is what the loader prints on stdout after tracer.Init
+	// succeeded and the warmup elapsed with tracer.Run still running. Probes
+	// are attached in Run, so a later attach failure shows only in the
+	// loader's exit code.
+	loaderReadyLine = "xcover-bench-loader-ready"
+
+	// loaderReadyTimeout bounds the wait for loaderReadyLine, that is for
+	// loading the syscall server, tracer.Init and the warmup.
+	loaderReadyTimeout = 5 * time.Minute
+
+	// loaderExitTimeout bounds the wait for the loader to detach and exit.
+	loaderExitTimeout = 2 * time.Minute
 )
 
 // agentLibPath is the path to the extracted bpftime agent library, set in
@@ -38,13 +62,12 @@ var (
 )
 
 func TestMain(m *testing.M) {
-	// Ensure the bpftime syscall-server is loaded into this process before
-	// any BPF operations. On the first invocation this re-execs the process
-	// with LD_PRELOAD set; the re-exec'd process finds the sentinel and
-	// continues normally.
-	if err := bpftime.EnsureSyscallServer(); err != nil {
-		fmt.Fprintf(os.Stderr, "bpftime: load syscall-server: %v\n", err)
-		os.Exit(1)
+	// The loader re-executes this binary with envLoader set. Only that
+	// process loads the bpftime syscall server: the server installs a seccomp
+	// filter, which every descendant inherits and none can remove, so the
+	// process that starts the targets must stay free of it.
+	if os.Getenv(envLoader) == "1" {
+		os.Exit(runLoader())
 	}
 
 	// Extract the bpftime agent library to a temp file so it can be
@@ -62,15 +85,10 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
-	// Do NOT call cleanSHM() here. The syscall-server's start_up() fires
-	// during library initialisation (before TestMain runs), via the openat
-	// interception. Removing the SHM here kills that session and call_once
-	// prevents it from being recreated, leaving all tracees unable to open it.
-	//
-	// Handler cleanup between benchmarks is handled naturally: probe.CloseBPFMod
-	// closes every BPF fd, the server intercepts close() and frees the slot.
-	// Any truly stale SHM from a previous crashed run is cleared by bpftime's
-	// own begin_new_session() → reset_server_state() on re-init.
+	if err := checkTargetsUnfiltered(); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
 
 	code := m.Run()
 
@@ -98,31 +116,42 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// cleanSHM removes stale bpftime shared memory segments.
-func cleanSHM() {
-	entries, err := os.ReadDir("/dev/shm")
+// targetEnv returns the environment of a target process: the one of the test
+// process without the variables that drive bpftime in the loader.
+func targetEnv() []string {
+	return filterEnv(os.Environ(), "LD_PRELOAD", envLoader, envSyscallServerLoaded, envGoSeccomp)
+}
+
+// checkTargetsUnfiltered starts a child the way the targets are started and
+// fails when it carries a seccomp filter. A filter inherited from the loader
+// makes the bpftime agent's syscalls in the tracee wait for the loader's
+// supervisor thread, a cost a tracee started by the user never pays.
+func checkTargetsUnfiltered() error {
+	cmd := exec.Command("cat", "/proc/self/status")
+	cmd.Env = targetEnv()
+	out, err := cmd.Output()
 	if err != nil {
-		return
+		return fmt.Errorf("read the seccomp state of a target process: %w", err)
 	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "bpftime_") {
-			os.Remove("/dev/shm/" + e.Name())
+	for _, line := range strings.Split(string(out), "\n") {
+		if v, ok := strings.CutPrefix(line, "Seccomp_filters:"); ok {
+			if n := strings.TrimSpace(v); n != "0" {
+				return fmt.Errorf("target processes inherit %s seccomp filter(s) from the benchmark process: the bpftime syscall server must be loaded in the loader process only", n)
+			}
+			return nil
 		}
 	}
+	return errors.New("no Seccomp_filters line in /proc/self/status: cannot tell whether target processes are free of the loader's seccomp filter")
 }
 
 // runTargetUserspace executes the target binary with the bpftime agent
 // injected via LD_PRELOAD and returns the ns/call value the binary prints.
 func runTargetUserspace(binary string) (float64, error) {
-	// Strip any LD_PRELOAD inherited from the test process (the syscall-server
-	// memfd path set by EnsureSyscallServer) so only the agent gets loaded.
-	env := filterEnv(os.Environ(), "LD_PRELOAD")
-	env = append(env,
+	cmd := exec.Command(binary)
+	cmd.Env = append(targetEnv(),
 		fmt.Sprintf("LD_PRELOAD=%s", agentLibPath),
 		"BPFTIME_VM_NAME=ubpf",
 	)
-	cmd := exec.Command(binary)
-	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
 		return 0, err
@@ -135,10 +164,8 @@ func runTargetUserspace(binary string) (float64, error) {
 
 // runTargetBaseline executes the target binary without bpftime injection.
 func runTargetBaseline(binary string) (float64, error) {
-	// Strip LD_PRELOAD so the syscall-server doesn't load in the baseline
-	// process — baseline must be a clean run with no bpftime overhead.
 	cmd := exec.Command(binary)
-	cmd.Env = filterEnv(os.Environ(), "LD_PRELOAD")
+	cmd.Env = targetEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		return 0, err
@@ -157,29 +184,133 @@ func lastLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// filterEnv returns a copy of env with all entries for the given key removed.
-func filterEnv(env []string, key string) []string {
-	prefix := key + "="
+// filterEnv returns a copy of env with all entries for the given keys removed.
+func filterEnv(env []string, keys ...string) []string {
 	out := make([]string, 0, len(env))
 	for _, e := range env {
-		if !strings.HasPrefix(e, prefix) {
+		name, _, _ := strings.Cut(e, "=")
+		if !slices.Contains(keys, name) {
 			out = append(out, e)
 		}
 	}
 	return out
 }
 
-// startTracerUserspace initialises and starts an xcover tracer in userspace
-// BPF mode. The returned cancel function must be called to stop the tracer.
-func startTracerUserspace(tb testing.TB, binary, include string) context.CancelFunc {
+// startLoader starts an xcover tracer in userspace BPF mode in a child
+// process, so that the targets this process starts are siblings of the loader
+// and not its descendants. It returns after the loader's tracer.Init succeeded
+// and the warmup elapsed, and stops the loader when the benchmark ends,
+// failing the benchmark if the tracer returned an error.
+func startLoader(tb testing.TB, binary, include string) {
 	tb.Helper()
 
+	self, err := os.Executable()
+	if err != nil {
+		tb.Fatalf("resolve the test binary: %v", err)
+	}
+
+	var stderr bytes.Buffer
+	cmd := exec.Command(self, binary, include)
+	// Dropping the syscall server sentinel makes the loader always load it.
+	cmd.Env = append(filterEnv(os.Environ(), envLoader, envSyscallServerLoaded), envLoader+"=1")
+	cmd.Stderr = &stderr
+	// The loader runs until its stdin reaches end of file, which also
+	// happens when this process dies.
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		tb.Fatalf("loader stdin: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		tb.Fatalf("loader stdout: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		tb.Fatalf("start loader: %v", err)
+	}
+
+	// Drain stdout to end of file so the loader never blocks on a full pipe
+	// and Wait is called only once the reads are done.
+	ready := make(chan struct{})
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		sc := bufio.NewScanner(stdout)
+		seen := false
+		for sc.Scan() {
+			if !seen && sc.Text() == loaderReadyLine {
+				seen = true
+				close(ready)
+			}
+		}
+		// Keep reading past a line the scanner cannot hold.
+		io.Copy(io.Discard, stdout) //nolint:errcheck
+	}()
+
+	exited := make(chan error, 1)
+	go func() {
+		<-drained
+		exited <- cmd.Wait()
+	}()
+
+	stop := func() error {
+		stdin.Close() //nolint:errcheck
+		select {
+		case err := <-exited:
+			return err
+		case <-time.After(loaderExitTimeout):
+			cmd.Process.Kill() //nolint:errcheck
+			<-exited           //nolint:errcheck
+			return fmt.Errorf("no exit within %s, killed", loaderExitTimeout)
+		}
+	}
+
+	select {
+	case <-ready:
+	case err := <-exited:
+		tb.Fatalf("loader exited before it was ready: %v\n%s", err, stderr.String())
+	case <-time.After(loaderReadyTimeout):
+		err := stop()
+		tb.Fatalf("loader not ready within %s (stop: %v)\n%s", loaderReadyTimeout, err, stderr.String())
+	}
+
+	tb.Cleanup(func() {
+		if err := stop(); err != nil {
+			tb.Errorf("stop loader: %v\n%s", err, stderr.String())
+		}
+	})
+
+	if os.Getenv("XCOVER_PAUSE_TRACEE") == "1" {
+		fmt.Printf("\n>>> SHM ready. In another terminal run:\n    catchsegv env LD_PRELOAD=%s BPFTIME_VM_NAME=ubpf BPFTIME_LOG_OUTPUT=console SPDLOG_LEVEL=debug %s\n>>> Press Enter when done.\n", agentLibPath, binary)
+		if tty, err := os.Open("/dev/tty"); err == nil {
+			buf := make([]byte, 1)
+			tty.Read(buf) //nolint:errcheck
+			tty.Close()
+		}
+	}
+}
+
+// runLoader is the body of the loader process started by startLoader. It
+// runs the tracer for the executable and include pattern given as arguments
+// until stdin reaches end of file, and returns the process exit code.
+func runLoader() int {
+	// On the first invocation this re-execs the process with the bpftime
+	// syscall server preloaded; the re-exec'd process continues from here.
+	if err := bpftime.EnsureSyscallServer(); err != nil {
+		fmt.Fprintf(os.Stderr, "bpftime: load syscall-server: %v\n", err)
+		return 1
+	}
+	if len(os.Args) != 3 {
+		fmt.Fprintf(os.Stderr, "loader: want <binary> <include pattern>, got %q\n", os.Args[1:])
+		return 1
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	logger := zerolog.Nop()
 
 	tracee := trace.NewUserTracee(
-		trace.WithTraceeExePath(binary),
-		trace.WithTraceeSymPatternInclude(include),
+		trace.WithTraceeExePath(os.Args[1]),
+		trace.WithTraceeSymPatternInclude(os.Args[2]),
 		trace.WithTraceeLogger(logger),
 	)
 	tracer := trace.NewUserTracer(
@@ -191,32 +322,33 @@ func startTracerUserspace(tb testing.TB, binary, include string) context.CancelF
 	)
 
 	if err := tracer.Init(ctx); err != nil {
-		cancel()
-		tb.Fatalf("tracer init (userspace): %v", err)
+		fmt.Fprintf(os.Stderr, "tracer init (userspace): %v\n", err)
+		return 1
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(1)
+	runErr := make(chan error, 1)
 	go func() {
-		defer wg.Done()
-		tracer.Run(ctx) //nolint:errcheck
+		runErr <- tracer.Run(ctx)
 	}()
 
-	time.Sleep(tracerWarmupUserspace)
-
-	if os.Getenv("XCOVER_PAUSE_TRACEE") == "1" {
-		fmt.Printf("\n>>> SHM ready. In another terminal run:\n    catchsegv env LD_PRELOAD=%s BPFTIME_VM_NAME=ubpf BPFTIME_LOG_OUTPUT=console SPDLOG_LEVEL=debug %s\n>>> Press Enter when done.\n", agentLibPath, binary)
-		if tty, err := os.Open("/dev/tty"); err == nil {
-			buf := make([]byte, 1)
-			tty.Read(buf) //nolint:errcheck
-			tty.Close()
-		}
+	// Run blocks until ctx is cancelled, so returning during the warmup
+	// means the tracer is not running, whatever the error.
+	select {
+	case err := <-runErr:
+		fmt.Fprintf(os.Stderr, "tracer run (userspace) ended during the warmup: %v\n", err)
+		return 1
+	case <-time.After(tracerWarmupUserspace):
 	}
+	fmt.Println(loaderReadyLine)
 
-	return func() {
-		cancel()
-		wg.Wait()
+	io.Copy(io.Discard, os.Stdin) //nolint:errcheck
+	cancel()
+	// Run returns nil when it stops on cancellation alone.
+	if err := <-runErr; err != nil {
+		fmt.Fprintf(os.Stderr, "tracer run (userspace): %v\n", err)
+		return 1
 	}
+	return 0
 }
 
 // BenchmarkBaseline measures plain function-call overhead with no probes
@@ -236,8 +368,7 @@ func BenchmarkBaseline(b *testing.B) {
 // No kernel trap — the BPF program runs inside the tracee via the bpftime
 // agent.
 func BenchmarkHit(b *testing.B) {
-	cancel := startTracerUserspace(b, hitBinary, `^target_func$`)
-	defer cancel()
+	startLoader(b, hitBinary, `^target_func$`)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -253,8 +384,7 @@ func BenchmarkHit(b *testing.B) {
 // BenchmarkIdle measures overhead on unprobed code while a probe is attached
 // to a different function. Expected result: idle ≈ baseline.
 func BenchmarkIdle(b *testing.B) {
-	cancel := startTracerUserspace(b, idleBinary, `^target_func$`)
-	defer cancel()
+	startLoader(b, idleBinary, `^target_func$`)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -270,8 +400,7 @@ func BenchmarkIdle(b *testing.B) {
 // BenchmarkMiss measures userspace BPF overhead on the cold path.
 // Every firing hits the slow path (map update + ringbuf reserve + submit).
 func BenchmarkMiss(b *testing.B) {
-	cancel := startTracerUserspace(b, missBinary, `^func_[0-9]+$`)
-	defer cancel()
+	startLoader(b, missBinary, `^func_[0-9]+$`)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

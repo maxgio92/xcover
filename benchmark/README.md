@@ -35,6 +35,8 @@ The hit path is the steady state for long-running programs. The miss path only f
 
 Each scenario has a C target binary that times its own execution using `clock_gettime(CLOCK_MONOTONIC)` around its main loop and prints `ns/call` to stdout. The Go benchmark driver starts the xcover tracer, runs the binary, and collects the reported value. The Go testing timer (`ns/op`) is not used for measurement - it only reflects total wall time including tracer startup and teardown.
 
+In userspace mode (`make bench-userspace`) the tracer runs in a separate loader process: each benchmark re-executes the test binary with `XCOVER_BENCH_LOADER=1`, the target path and the include pattern, and that process loads the bpftime syscall server and runs the tracer until the benchmark closes its stdin. The syscall server installs a seccomp filter (`pkg/bpftime` sets `BPFTIME_GO_SECCOMP=1`), and a seccomp filter is inherited by every descendant. The test process therefore starts the targets itself, so they are siblings of the loader and run without the filter, like a tracee that a user starts. The run fails at startup if a process started the way the targets are reports a `Seccomp_filters` value other than 0 in `/proc/self/status`.
+
 `-benchtime=1x` is intentional: it runs each benchmark body exactly once per `-count` round. Time-based benchtime would let BPF map state carry over between `b.N` iterations, turning miss measurements into hit measurements after the first iteration.
 
 ## Running

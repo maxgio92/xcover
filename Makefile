@@ -49,7 +49,9 @@ $(PROGRAM)/frontend:
 #
 # The binary must be dynamically linked: the bpftime syscall server is
 # injected through LD_PRELOAD, which the dynamic loader honours and a static
-# binary ignores. cgo plus the external linker yields the dynamic ELF.
+# binary ignores. cgo plus the external linker yields the dynamic ELF. cgo is
+# also what lets xcover survive a signal handled on a bpftime thread
+# (pkg/bpftime/cgo.go), so -buildmode=pie with CGO_ENABLED=0 is no substitute.
 .PHONY: $(PROGRAM)-userspace
 $(PROGRAM)-userspace: $(BPFTIME) $(PROGRAM)/bpf
 	CC=gcc \

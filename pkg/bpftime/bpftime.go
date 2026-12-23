@@ -71,6 +71,11 @@ const (
 	maxShmNameLen    = 255
 )
 
+// errNoCgo refuses a build that checkDynamicallyLinked accepts when it is a
+// PIE: without runtime/cgo xcover dies in the signal handler on some stops
+// and writes no report (cgo.go).
+var errNoCgo = errors.New("bpftime: xcover was built without cgo, which userspace BPF mode requires; rebuild with \"make xcover-userspace\"")
+
 // CheckLifecycleLock returns an error when bpftime's lifecycle lock file
 // exists and the current user cannot open it. bpftime fails open in that
 // case: the agent in the traced process attaches nothing and the session
@@ -157,10 +162,15 @@ func checkLockFile(path string, open func(string) error) error {
 //
 // The function is a no-op when the XCOVER_BPFTIME_LOADED sentinel is already
 // set in the environment (i.e. we are in the re-exec'd process). It fails
-// without re-executing when the running binary is statically linked.
+// without re-executing when the running binary was built without cgo or is
+// statically linked.
 //
 // Must be called before any BPF operations are performed.
 func EnsureSyscallServer() error {
+	if !cgoLinked {
+		return errNoCgo
+	}
+
 	if os.Getenv(envSentinel) == "1" {
 		return nil
 	}

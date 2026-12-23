@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime/debug"
 	"strings"
 	"syscall"
 	"testing"
@@ -94,7 +93,7 @@ func TestCheckDynamicallyLinked(t *testing.T) {
 		// cgo.go makes every cgo-enabled userspace build of this package,
 		// the test binary included, dynamically linked. Without cgo Go
 		// drops cgo.go and the test binary is static.
-		if !cgoEnabled() {
+		if !cgoLinked {
 			t.Skip("test binary built with CGO_ENABLED=0 is statically linked")
 		}
 		require.NoError(t, checkDynamicallyLinked(selfExe))
@@ -125,22 +124,6 @@ func TestCheckDynamicallyLinked(t *testing.T) {
 	t.Run("unreadable path is an error", func(t *testing.T) {
 		require.Error(t, checkDynamicallyLinked(filepath.Join(t.TempDir(), "missing")))
 	})
-}
-
-// cgoEnabled reports whether the test binary was built with cgo.
-func cgoEnabled() bool {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return false
-	}
-
-	for _, s := range info.Settings {
-		if s.Key == "CGO_ENABLED" {
-			return s.Value == "1"
-		}
-	}
-
-	return false
 }
 
 func TestLockFilePath(t *testing.T) {

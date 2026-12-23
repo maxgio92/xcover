@@ -235,7 +235,14 @@ profile must allow the `seccomp` and `prctl` syscalls.
 is dynamically linked. `make xcover-userspace` builds it with
 `CGO_ENABLED=1` and `-ldflags=-linkmode=external`, and `pkg/bpftime/cgo.go`
 imports `C` under the `userspace` tag so that the link is dynamic whatever
-the other packages import. Before the re-exec, `checkDynamicallyLinked` reads
+the other packages import. cgo is required for a second reason: bpftime's
+threads in the xcover process can be the ones that handle `SIGINT` or
+`SIGTERM`, and the Go signal handler runs on a thread the Go runtime did not
+create only when `runtime/cgo` is linked. A dynamically linked build without
+cgo (`CGO_ENABLED=0 go build -buildmode=pie`) loads the syscall server but
+exits with `fatal: bad g in signal handler` on some stops and writes no
+report, so `EnsureSyscallServer` returns an error in a userspace build
+without cgo. Before the re-exec, `checkDynamicallyLinked` reads
 `/proc/self/exe` and returns an error when it has no `PT_INTERP` program
 header, so a static binary refuses to start userspace mode instead of
 running with the preload ignored. The default `xcover` binary is built with

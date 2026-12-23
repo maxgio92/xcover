@@ -273,11 +273,16 @@ bpftime at 96a5860 and from the host setting, and the loader library plays no
 part in it. `xcover run --userspace-bpf` now checks the lock file before it
 starts and exits with an error that names the file and its owner.
 
-The userspace binary can be dynamically linked without cgo. A build with
+The userspace binary needs cgo. A build with
 `CGO_ENABLED=0 go build -buildmode=pie -tags userspace` has a dynamic linker
-entry and no library dependency, so `LD_PRELOAD` of the syscall server works
-and no C compiler is needed. That build passed the userspace e2e tests twice.
-The Makefile still builds `xcover-userspace` with cgo and external linking.
+entry and no library dependency, so `LD_PRELOAD` of the syscall server works,
+but about one stop in forty ends with `fatal: bad g in signal handler` and no
+report: a bpftime thread handles `SIGTERM`, either delivered to it or taken
+with `sigtimedwait` in bpftime's `epoll_wait` emulation, and without
+`runtime/cgo` the Go signal handler cannot run on that thread. Blocking the
+signal before the re-exec does not prevent the second case. The Makefile
+builds `xcover-userspace` with cgo and external linking, and
+`EnsureSyscallServer` returns an error in a userspace build without cgo.
 bpftime offers no supported way to load the syscall server into the loader
 without `LD_PRELOAD`: its CLI preloads it, its Frida injection targets the
 agent in the traced process, and its seccomp notifier refuses notifications

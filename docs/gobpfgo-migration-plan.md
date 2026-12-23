@@ -270,7 +270,18 @@ writable. The file outlives the session, so the result depends on who ran
 first: after a user run every root tracee is skipped, and after the file is
 removed and root runs first, root and user tracees both work. This comes from
 bpftime at 96a5860 and from the host setting, and the loader library plays no
-part in it.
+part in it. `xcover run --userspace-bpf` now checks the lock file before it
+starts and exits with an error that names the file and its owner.
+
+The userspace binary can be dynamically linked without cgo. A build with
+`CGO_ENABLED=0 go build -buildmode=pie -tags userspace` has a dynamic linker
+entry and no library dependency, so `LD_PRELOAD` of the syscall server works
+and no C compiler is needed. That build passed the userspace e2e tests twice.
+The Makefile still builds `xcover-userspace` with cgo and external linking.
+bpftime offers no supported way to load the syscall server into the loader
+without `LD_PRELOAD`: its CLI preloads it, its Frida injection targets the
+agent in the traced process, and its seccomp notifier refuses notifications
+from child processes.
 
 Startup cost in kernel mode, 10000 probes on the miss target:
 

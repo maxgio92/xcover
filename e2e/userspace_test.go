@@ -37,6 +37,9 @@ const (
 	// agent in the tracee share (bpftime DEFAULT_GLOBAL_SHM_NAME). bpftime
 	// leaves it behind when xcover stops.
 	bpftimeShmFile = "/dev/shm/bpftime_maps_shm"
+	// userspaceNoHitsWarningText is a substring of the warning the daemon
+	// logs on stop when a userspace session acked no function.
+	userspaceNoHitsWarningText = "no function was hit"
 )
 
 // TestUserspacePathForms checks that a userspace run attaches and reports a
@@ -137,6 +140,38 @@ func TestUserspaceReportsEveryFunctionUnderLoad(t *testing.T) {
 	}
 	if len(missing) > 0 {
 		t.Fatalf("%d of %d called functions are not acked, first ones: %v", len(missing), funcCount, missing[:min(len(missing), 10)])
+	}
+}
+
+// TestUserspaceWarnsWhenNothingWasHit runs the tracee without the bpftime
+// agent, so it runs untraced, and checks that the daemon log carries the
+// no-hits warning next to an empty report. A second session with the agent
+// preloaded must not log it.
+func TestUserspaceWarnsWhenNothingWasHit(t *testing.T) {
+	xcover := userspaceBinary(t)
+	workDir := t.TempDir()
+	bin := buildUserspaceCFixture(t, workDir)
+	runArgs := []string{"--path", bin, userspaceCInclude}
+
+	logOffset := startXcoverDaemonEnv(t, xcover, workDir, nil, append(slices.Clone(runArgs), "--userspace-bpf"))
+	t.Logf("running %s without the agent", commandLine(bin, "add"))
+	runCommand(t, workDir, 30*time.Second, bin, "add")
+	stopXcoverDaemon(t, xcover, workDir)
+
+	if report := readReport(t, filepath.Join(workDir, reportFile)); len(report.FuncsAck) != 0 {
+		t.Fatalf("a tracee without the agent was traced; ack=%v", report.FuncsAck)
+	}
+	if tail := readSince(t, logFile, logOffset); !strings.Contains(tail, userspaceNoHitsWarningText) {
+		t.Fatalf("daemon log does not contain %q after a session with no hit:\n%s", userspaceNoHitsWarningText, tail)
+	}
+
+	logOffset = fileSize(t, logFile)
+	report := runUserspaceSession(t, xcover, workDir, nil, runArgs, bin, "add")
+	if !slices.Contains(report.FuncsAck, "add") {
+		t.Fatalf("the traced session did not ack add; ack=%v", report.FuncsAck)
+	}
+	if tail := readSince(t, logFile, logOffset); strings.Contains(tail, userspaceNoHitsWarningText) {
+		t.Fatalf("daemon log contains %q after a session with a hit:\n%s", userspaceNoHitsWarningText, tail)
 	}
 }
 

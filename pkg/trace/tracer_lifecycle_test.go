@@ -297,6 +297,78 @@ func TestRun_WarnsOnThreadPIDFilter(t *testing.T) {
 		"warning must be logged before attach and again before the report:\n%s", logs.String())
 }
 
+// TestRun_WarnsOnNoHits pins the wiring of the no-hits
+// warning: Run emits it once before the report when a userspace mode session
+// acked nothing, decides after the drain, so an event that only surfaces
+// once the links are detached counts as a hit, and stays silent after a poll
+// failure, which already explains the missing hits. Deleting or moving the
+// call site leaves TestWarnNoHits green.
+func TestRun_WarnsOnNoHits(t *testing.T) {
+	const lateDelay = 20 * time.Millisecond
+
+	origQuiet := drainQuietPeriod
+	drainQuietPeriod = 10 * lateDelay
+	t.Cleanup(func() { drainQuietPeriod = origQuiet })
+
+	pollErr := errors.New("epoll_wait failed")
+	for _, tt := range []struct {
+		name      string
+		late      int
+		pollErr   error
+		wantWarns int
+	}{
+		// Names stay short: the subtest name is part of the socket path.
+		{name: "no event", wantWarns: 1},
+		{name: "late event", late: 1},
+		{name: "poll failure", pollErr: pollErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &fakeProbe{events: make(chan []byte, 1), pollErr: tt.pollErr}
+			// Encoded up front: require must not run in the goroutine below.
+			lateEvents := make([][]byte, 0, tt.late)
+			for i := range tt.late {
+				lateEvents = append(lateEvents, encodeEvent(t, cookie(lifecycleEntries[i].Offset)))
+			}
+			// The event lands after the links are detached, inside the drain
+			// window, so a decision taken before the drain would miss it.
+			p.onDetach = func() {
+				go func() {
+					time.Sleep(lateDelay)
+					for _, ev := range lateEvents {
+						p.events <- ev
+					}
+				}()
+			}
+			tracer, _ := newLifecycleTracer(t, p)
+			// The healthcheck listener logs from its own goroutine, so the
+			// buffer needs zerolog's SyncWriter.
+			var logs bytes.Buffer
+			WithTracerLogger(zerolog.New(zerolog.SyncWriter(&logs)))(tracer)
+			WithTracerUserspaceBPF(true)(tracer)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			require.NoError(t, tracer.Init(ctx))
+			// A poll failure ends Run on its own; cancelling as well would
+			// race the two exits.
+			if tt.pollErr == nil {
+				cancel()
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- tracer.Run(ctx) }()
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, tt.pollErr)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Run did not return after context cancellation")
+			}
+
+			require.Equal(t, tt.wantWarns, strings.Count(logs.String(), "no function was hit"), logs.String())
+		})
+	}
+}
+
 // TestRun_PollErrorEndsRun asserts that a ring buffer poll failure ends Run
 // with that error without waiting for cancellation, after the events already
 // buffered were acked, the links detached and the report written.

@@ -123,6 +123,37 @@ Waiting for readiness, stopping and the report format are the same as in
 kernel mode. The two demos in `demo/userspace/` and `demo/userspace-stripped/`
 script this flow; see [demo/README.md](../demo/README.md).
 
+## A session that records no hit
+
+The agent attaches inside the traced process, and xcover gets no error when it
+does not. `xcover wait` returns, the program runs untraced and the report
+shows no function as hit. The agent does not attach when:
+
+- the traced process started without the agent preloaded, or while no
+  userspace session was running;
+- another process held bpftime's lock file
+  `/tmp/bpftime-shm-bpftime_maps_shm.lock` exclusively at the moment the
+  traced process started. xcover holds it while it starts, until
+  `xcover wait` returns, and another bpftime tool holds it while it starts
+  and while it exits. The agent does not wait for the lock;
+- the shared memory file `/dev/shm/bpftime_maps_shm` was removed while xcover
+  was running;
+- the traced process runs as another user and cannot open the lock file or
+  the shared memory file; see
+  [Running as different users](#running-as-different-users).
+
+Start the traced process after `xcover wait` returns, and do not start or
+stop another bpftime tool on the host while a traced process starts. xcover
+refuses a second `xcover run` while one is running.
+
+When a userspace session ends with no function hit, `xcover run` logs the
+warning `no function was hit: in userspace mode a process is traced when it
+starts with the bpftime agent preloaded ...` before it writes the report, on
+stderr or in `/tmp/xcover.log` with `--detach`. The exit code and the report
+do not change. xcover cannot tell an agent that did not attach from a program
+that called none of the traced functions or was not run, so the warning
+appears in those cases too.
+
 ## Running as different users
 
 Run xcover and the traced process as the same user. bpftime serialises its

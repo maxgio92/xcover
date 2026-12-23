@@ -163,6 +163,42 @@ func TestWarnDrops(t *testing.T) {
 	}
 }
 
+// TestWarnNoHits asserts a session that acked no function warns in userspace
+// mode only, where the bpftime agent can skip attaching without xcover
+// noticing.
+func TestWarnNoHits(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		userspaceBPF bool
+		hits         int
+		warn         bool
+	}{
+		{name: "userspace BPF with no hit warns", userspaceBPF: true, warn: true},
+		{name: "userspace BPF with a hit stays silent", userspaceBPF: true, hits: 1},
+		{name: "kernel mode with no hit stays silent"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			tracer := NewUserTracer(
+				WithTracerLogger(zerolog.New(&out)),
+				WithTracerUserspaceBPF(tt.userspaceBPF),
+			)
+			for i := range tt.hits {
+				tracer.ack.Store(cookie(i), struct{}{})
+			}
+			tracer.warnNoHits()
+			if tt.warn {
+				require.Contains(t, out.String(), `"level":"warn"`)
+				require.Contains(t, out.String(), "no function was hit")
+				require.Contains(t, out.String(), "LD_PRELOAD=$(xcover agent extract)")
+				require.Contains(t, out.String(), "docs/userspace-bpf.md")
+			} else {
+				require.Empty(t, out.String())
+			}
+		})
+	}
+}
+
 // TestCheckPIDFilter asserts the kernel PID filter check runs only for an
 // active filter in kernel mode, warns about undercounting when the kernel
 // filters by thread or the check was inconclusive, and that the warning

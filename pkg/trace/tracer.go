@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/maxgio92/xcover/internal/settings"
+	"github.com/maxgio92/xcover/internal/utils"
 	"github.com/maxgio92/xcover/pkg/coverage"
 	"github.com/maxgio92/xcover/pkg/healthcheck"
 	"github.com/maxgio92/xcover/pkg/probe"
@@ -298,6 +299,10 @@ func (t *UserTracer) waitAndReport(ctx context.Context, pollErr <-chan error, st
 
 	t.warnDrops()
 	t.warnPIDFilter()
+	// A poll failure already explains missing hits.
+	if runErr == nil {
+		t.warnNoHits()
+	}
 
 	return stderrors.Join(runErr, t.writeReport(ReportFileName))
 }
@@ -343,6 +348,19 @@ func (t *UserTracer) warnPIDFilter() {
 		return
 	}
 	ev.Err(t.pidFilterErr).Msg("could not check whether the kernel filters uprobe_multi by thread group; the report may undercount on a multithreaded target, use a kernel with commit 46ba0e49b642 (6.6.35, 6.9.5, 6.10 or newer) or drop --pid")
+}
+
+// warnNoHits warns when a userspace mode session acked no function. The
+// bpftime agent attaches inside the traced process and xcover gets no error
+// when it does not, so an empty session is the only sign that the process
+// may have run untraced. It cannot be told apart from a program that called
+// no traced function. Kernel mode has no such cause and stays silent.
+func (t *UserTracer) warnNoHits() {
+	if !t.userspaceBPF || utils.LenSyncMap(&t.ack) > 0 {
+		return
+	}
+	t.logger.Warn().
+		Msg("no function was hit: in userspace mode a process is traced when it starts with the bpftime agent preloaded (LD_PRELOAD=$(xcover agent extract)) while xcover is running, as the same user, and while no other bpftime session starts or stops; the traced process may have run untraced, see docs/userspace-bpf.md")
 }
 
 // kernelRelease returns the running kernel release from uname, or "unknown"

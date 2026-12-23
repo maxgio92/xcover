@@ -367,6 +367,24 @@ thread group` means the probe itself failed; the wrapped error names the
 reason. Treat it the same way, since the report may undercount for the same
 reason.
 
+## `no function was hit: in userspace mode a process is traced when it starts with the bpftime agent preloaded`
+
+Logged as a warning by `xcover run --userspace-bpf` before the report is
+written, when the session ends with no function hit. The run continues; the
+exit code and the report do not change. Kernel mode does not log it.
+
+**Cause.** The bpftime agent attaches inside the traced process, and xcover
+gets no error when it does not (`warnNoHits` in `pkg/trace/tracer.go`). The
+traced process started without `LD_PRELOAD`, started as another user, started
+before `xcover wait` returned or while another bpftime tool was starting or
+stopping, or started after `/dev/shm/bpftime_maps_shm` was removed. The same warning appears when the
+program called none of the traced functions or was not run.
+
+**Fix.** Start the program after `xcover wait` returns, with
+`LD_PRELOAD=$(xcover agent extract)`, as the user that runs xcover, and
+while no other bpftime tool starts or stops on the host. See
+[userspace-bpf.md](userspace-bpf.md#a-session-that-records-no-hit).
+
 ## `xcover-report.json` is missing after the session
 
 **Cause.** The report is written when the daemon receives `SIGINT` or
@@ -408,6 +426,8 @@ file` or an earlier error. Stop with `xcover stop` or `Ctrl-C`, never
   container-local PID selects a different process on the host.
 - `--pid` was set on a kernel that filters `uprobe_multi` by thread; see the
   warning section above.
+- In userspace BPF mode the bpftime agent did not attach, so nothing was
+  recorded; see the `no function was hit` warning section above.
 
 **Fix.** Read `/tmp/xcover.log`, then narrow the probe set with
 `--scope project`, `--include` or `--exclude`. For the drops warning, raise

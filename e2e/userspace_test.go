@@ -157,8 +157,8 @@ func userspaceBinary(t *testing.T) string {
 	}
 	t.Logf("using userspace xcover binary: %s", xcover)
 
-	// Userspace mode is for unprivileged users. A session run as root
-	// reported ready and recorded no hit, for a reason not established, so
+	// Userspace mode is for unprivileged users. As root the result depends
+	// on who created bpftime's lock file in /tmp (docs/userspace-bpf.md), so
 	// root is an unmet precondition and not a product failure here.
 	if os.Geteuid() == 0 {
 		userspaceSkipOrFail(t, "the userspace e2e tests are running as root; run them as an unprivileged user")

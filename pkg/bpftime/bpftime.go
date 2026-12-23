@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -62,7 +63,92 @@ const (
 	syscallServerMemfdName = "bpftime-syscall-server"
 	agentMemfdName         = "bpftime-agent"
 	agentTempPattern       = "bpftime-agent-*.so"
+
+	// bpftime reads the shared memory name from this variable
+	// (runtime/src/bpftime_config.cpp) into a 256-byte buffer.
+	envGlobalShmName = "BPFTIME_GLOBAL_SHM_NAME"
+	defaultShmName   = "bpftime_maps_shm"
+	maxShmNameLen    = 255
 )
+
+// CheckLifecycleLock returns an error when bpftime's lifecycle lock file
+// exists and the current user cannot open it. bpftime fails open in that
+// case: the agent in the traced process attaches nothing and the session
+// records no hit. With fs.protected_regular set the kernel refuses the open,
+// even for root, when the file in sticky /tmp belongs to another user.
+//
+// It is a no-op in the re-executed process, where the syscall server's
+// seccomp filter is installed: the check is only meaningful, and only
+// needed, before EnsureSyscallServer re-executes.
+func CheckLifecycleLock() error {
+	if os.Getenv(envSentinel) == "1" {
+		return nil
+	}
+
+	name, ok := os.LookupEnv(envGlobalShmName)
+	if !ok {
+		name = defaultShmName
+	}
+
+	return checkLockFile(lockFilePath(name), openLockFile)
+}
+
+// lockFilePath mirrors shm_lifecycle_lock in bpftime's
+// runtime/src/bpftime_shm_internal.cpp.
+func lockFilePath(shmName string) string {
+	if len(shmName) > maxShmNameLen {
+		shmName = ""
+	}
+
+	sanitized := []byte(shmName)
+	for i, c := range sanitized {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '_', c == '-', c == '.':
+		default:
+			sanitized[i] = '_'
+		}
+	}
+	if len(sanitized) == 0 {
+		sanitized = []byte("default")
+	}
+
+	return "/tmp/bpftime-shm-" + string(sanitized) + ".lock"
+}
+
+// openLockFile opens path with the flags bpftime uses. O_CREAT is what makes
+// the kernel apply fs.protected_regular.
+func openLockFile(path string) error {
+	fd, err := unix.Open(path, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC, 0666)
+	if err != nil {
+		return err
+	}
+
+	return unix.Close(fd)
+}
+
+// checkLockFile opens path only when it exists, so that bpftime stays the one
+// that creates it.
+func checkLockFile(path string, open func(string) error) error {
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot stat bpftime lock file: %w", err)
+	}
+
+	if err := open(path); err != nil {
+		owner := "another user"
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			owner = fmt.Sprintf("uid %d", st.Uid)
+		}
+
+		return fmt.Errorf("cannot open bpftime lock file %s: %w: it is owned by %s; remove it or run xcover as that user", path, err, owner)
+	}
+
+	return nil
+}
 
 // EnsureSyscallServer injects the bpftime syscall-server library into the
 // current process if it has not been loaded yet. Injection is achieved by

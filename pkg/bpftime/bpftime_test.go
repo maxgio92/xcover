@@ -3,10 +3,13 @@
 package bpftime
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -138,4 +141,46 @@ func cgoEnabled() bool {
 	}
 
 	return false
+}
+
+func TestLockFilePath(t *testing.T) {
+	tests := map[string]string{
+		"bpftime_maps_shm":       "/tmp/bpftime-shm-bpftime_maps_shm.lock",
+		"a/b c-1.x":              "/tmp/bpftime-shm-a_b_c-1.x.lock",
+		"":                       "/tmp/bpftime-shm-default.lock",
+		strings.Repeat("a", 256): "/tmp/bpftime-shm-default.lock",
+	}
+	for name, want := range tests {
+		require.Equal(t, want, lockFilePath(name))
+	}
+}
+
+func TestCheckLockFile(t *testing.T) {
+	t.Run("an absent file passes and is not created", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "absent.lock")
+
+		require.NoError(t, checkLockFile(path, openLockFile))
+		require.NoFileExists(t, path)
+	})
+
+	t.Run("an openable file passes", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "present.lock")
+		require.NoError(t, os.WriteFile(path, nil, 0o666))
+
+		require.NoError(t, checkLockFile(path, openLockFile))
+	})
+
+	// EACCES from fs.protected_regular needs root and a file owned by
+	// another user, so the open is injected.
+	t.Run("an open error names the file and its owner", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "denied.lock")
+		require.NoError(t, os.WriteFile(path, nil, 0o666))
+
+		err := checkLockFile(path, func(string) error { return syscall.EACCES })
+
+		require.ErrorIs(t, err, syscall.EACCES)
+		require.EqualError(t, err, fmt.Sprintf(
+			"cannot open bpftime lock file %s: permission denied: it is owned by uid %d; remove it or run xcover as that user",
+			path, os.Getuid()))
+	})
 }

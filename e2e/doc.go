@@ -19,7 +19,9 @@
 //
 // The userspace BPF tests (userspace_test.go) read a second binary, the one
 // make xcover-userspace builds, from XCOVER_E2E_USERSPACE_BIN. They need no
-// root. They skip when the variable is unset, when running as root, when
+// root. They skip when the variable is unset, when running as root (the
+// result then depends on who created bpftime's lock file in /tmp, see
+// docs/userspace-bpf.md), when
 // stale /tmp/xcover.{pid,sock} or /dev/shm/bpftime_maps_shm files exist, when
 // /tmp/xcover.log is not writable, or when cc is missing. XCOVER_E2E_REQUIRE does not change that,
 // because the jobs that set it have no userspace binary;

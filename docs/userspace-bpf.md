@@ -123,6 +123,32 @@ Waiting for readiness, stopping and the report format are the same as in
 kernel mode. The two demos in `demo/userspace/` and `demo/userspace-stripped/`
 script this flow; see [demo/README.md](../demo/README.md).
 
+## Running as different users
+
+Run xcover and the traced process as the same user. bpftime serialises its
+startup through a lock file, `/tmp/bpftime-shm-bpftime_maps_shm.lock` (the
+name follows `BPFTIME_GLOBAL_SHM_NAME`), which it creates on first use and
+never removes. With the sysctl `fs.protected_regular` set to 1 or 2, the kernel
+refuses an `O_CREAT` open of an existing file in the sticky `/tmp` when the
+file belongs to neither the caller nor the owner of `/tmp`, even for root.
+bpftime opens the lock file with `O_CREAT`. So after an unprivileged user
+created the file, root cannot open it; a file created by root belongs to the
+owner of `/tmp` and is open to everyone.
+
+`xcover run --userspace-bpf` checks this before it starts and exits with
+`cannot open bpftime lock file <path>: permission denied: it is owned by uid
+<N>; remove it or run xcover as that user`. Remove the lock file when you
+switch users.
+
+xcover cannot detect two cases, because they happen in the traced process:
+
+- A traced process run as root after an unprivileged user created the lock
+  file cannot open it. The agent then attaches nothing and reports nothing, so
+  the session records no hit.
+- With xcover run as root and an unprivileged traced process, the shared
+  memory file `/dev/shm/bpftime_maps_shm` is owned by root with mode 0644, so
+  the traced process cannot open it and records no hit.
+
 ## Limitations
 
 - **Not transparent.** You must set `LD_PRELOAD` on the tracee's command

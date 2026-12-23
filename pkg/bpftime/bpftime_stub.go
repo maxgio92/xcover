@@ -23,6 +23,12 @@ func EnsureSyscallServer() error {
 	return errNotBuilt
 }
 
+// CheckLifecycleLock is a no-op stub: EnsureSyscallServer reports the missing
+// userspace support.
+func CheckLifecycleLock() error {
+	return nil
+}
+
 // ExtractAgent is a no-op stub. It always returns an error indicating that
 // this binary was not compiled with userspace BPF support.
 func ExtractAgent() (string, error) {

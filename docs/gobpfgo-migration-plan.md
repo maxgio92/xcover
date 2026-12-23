@@ -261,6 +261,17 @@ p=0.357), and the hit path was 16% faster on this branch.
 One branch sample at N=10000 reported 15.86 ns per call, which means the
 probes did not fire in that run although `xcover wait` had returned.
 
+A userspace session can report ready and record nothing when root is
+involved. The bpftime agent opens `/tmp/bpftime-shm-bpftime_maps_shm.lock`
+with `O_CREAT` before it attaches, and gives up without a message when that
+fails. With `fs.protected_regular=1` the kernel refuses that open for root when
+an unprivileged user created the file, because `/tmp` is sticky and world
+writable. The file outlives the session, so the result depends on who ran
+first: after a user run every root tracee is skipped, and after the file is
+removed and root runs first, root and user tracees both work. This comes from
+bpftime at 96a5860 and from the host setting, and the loader library plays no
+part in it.
+
 Startup cost in kernel mode, 10000 probes on the miss target:
 
 | Measurement | main | branch | Delta |

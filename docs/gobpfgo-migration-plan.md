@@ -259,7 +259,16 @@ p=0.357), and the hit path was 16% faster on this branch.
   also goes through the seccomp filter.
 
 One branch sample at N=10000 reported 15.86 ns per call, which means the
-probes did not fire in that run although `xcover wait` had returned.
+probes did not fire in that run although `xcover wait` had returned. Sixty
+back-to-back sessions of the branch binary alone did not repeat it. Two
+conditions reproduce the same figure on demand, because the bpftime agent
+skips attaching without a message in both: another process holds bpftime's
+lifecycle lock exclusively at the moment the traced process starts (16.02 ns),
+and the shared memory file is removed while the loader is ready (17.10 ns). A
+bpftime syscall server holds that lock while it starts and while it exits, and
+only `xcover run` loads one. The sample came from a loop that alternated three
+loader builds, so a loader of another build starting or exiting at that moment
+is the likely trigger, and that was not reproduced.
 
 A userspace session can report ready and record nothing when root is
 involved. The bpftime agent opens `/tmp/bpftime-shm-bpftime_maps_shm.lock`

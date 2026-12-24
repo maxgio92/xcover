@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"math"
 	"os"
 	"os/exec"
@@ -386,6 +387,29 @@ func TestBpftimeShmMemoryMiB(t *testing.T) {
 			require.Equal(t, tt.want, bpftimeShmMemoryMiB(tt.env))
 		})
 	}
+}
+
+// TestOptionsPreflight_UserspaceChecksLifecycleLock proves the userspace
+// preflight returns the bpftime lock check's error, and that kernel mode
+// does not run the check.
+func TestOptionsPreflight_UserspaceChecksLifecycleLock(t *testing.T) {
+	lockErr := errors.New("lock file not openable")
+	calls := 0
+	orig := checkLifecycleLock
+	checkLifecycleLock = func() error {
+		calls++
+		return lockErr
+	}
+	t.Cleanup(func() { checkLifecycleLock = orig })
+
+	o := newTestOptions(t)
+	o.skipPreflight = true
+	require.NoError(t, o.preflight())
+	require.Zero(t, calls)
+
+	o.userspaceBPF = true
+	require.ErrorIs(t, o.preflight(), lockErr)
+	require.Equal(t, 1, calls)
 }
 
 // TestOptionsSetup proves setup replaces a PID file naming another process

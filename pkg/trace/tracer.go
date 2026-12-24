@@ -193,9 +193,11 @@ func (t *UserTracer) Run(ctx context.Context) error {
 	}()
 
 	// Defers run LIFO: CloseBPFMod must be registered before CloseEventBuf so
-	// it runs second, after CloseEventBuf stops the ring buffer poll goroutine.
-	// Registering it before attach also detaches the links created by the
-	// batches that succeeded when a later batch or InitEventBuf fails.
+	// it runs second, after the ring buffer reader is closed. DrainEventBuf,
+	// called on every path once polling has started, ends the poll loop.
+	// CloseEventBuf then closes the reader.
+	// Registering CloseBPFMod before attach also detaches the links created
+	// by the batches that succeeded when a later batch or InitEventBuf fails.
 	defer t.probe.CloseBPFMod()
 
 	// Attach one uprobe per function to trace. Fail before signalling

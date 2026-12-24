@@ -511,9 +511,10 @@ func (p *Probe) drainEventBuf(rb evtBufConsumer) error {
 	}
 }
 
-// CloseEventBuf stops the poll loop and closes the ring buffer reader. Events
-// still in the ring are discarded; the events channel is left open, so a
-// receiver never observes a close.
+// CloseEventBuf closes the ring buffer reader. Closing evtBufStop first ends
+// the poll loop for a caller that did not drain and releases a sample
+// callback blocked on a full channel. Events still in the ring are discarded.
+// The events channel is left open, so a receiver never observes a close.
 func (p *Probe) CloseEventBuf() {
 	close(p.evtBufStop)
 	p.evtBufMu.Lock()
@@ -535,8 +536,8 @@ func (p *Probe) DetachLinks() {
 }
 
 // CloseBPFMod detaches any links still attached and then closes the BPF
-// module. Must be called after CloseEventBuf so the ring buffer poll goroutine
-// has already stopped.
+// module. Must be called after CloseEventBuf, by which point the poll loop
+// has been ended by DrainEventBuf or by CloseEventBuf itself.
 func (p *Probe) CloseBPFMod() {
 	p.DetachLinks()
 	// Close is nil-safe and always returns nil.

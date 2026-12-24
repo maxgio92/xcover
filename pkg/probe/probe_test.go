@@ -454,10 +454,11 @@ func TestDrainEventBuf(t *testing.T) {
 
 		drainDone := make(chan error, 1)
 		go func() { drainDone <- p.drainEventBuf(rb) }()
+		require.Eventually(t, p.evtBufDrained.Load, 5*time.Second, time.Millisecond)
 		select {
 		case <-drainDone:
 			t.Fatal("drain consumed while a poll was running")
-		case <-time.After(20 * time.Millisecond):
+		default:
 		}
 		close(release)
 

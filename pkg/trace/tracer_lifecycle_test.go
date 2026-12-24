@@ -168,13 +168,12 @@ func TestRun_AttachFailure(t *testing.T) {
 // TestRun_DrainsBufferedEventsOnCancel asserts that on cancellation the
 // uprobes are detached before the report is written, and that both the
 // events already buffered and those only the final drain of the ring
-// delivers are acked before Run returns. The events channel is full when the
-// drain starts, so the drain completes only if the consumer is still
-// receiving.
+// delivers are acked before Run returns. The drain delivers more events than
+// the channel holds, so it completes only if the consumer is still receiving.
 func TestRun_DrainsBufferedEventsOnCancel(t *testing.T) {
 	const (
 		buffered = 300
-		late     = 3
+		late     = buffered + 3
 	)
 
 	origReport := ReportFileName
@@ -204,7 +203,7 @@ func TestRun_DrainsBufferedEventsOnCancel(t *testing.T) {
 	for range buffered {
 		p.events <- encodeEvent(t, cookie(lifecycleEntries[len(lifecycleEntries)-1].Offset))
 	}
-	// Cancel before Run consumes anything so the drain meets a full channel.
+	// Cancel before Run starts so it goes straight to the shutdown path.
 	cancel()
 
 	done := make(chan error, 1)
@@ -222,11 +221,10 @@ func TestRun_DrainsBufferedEventsOnCancel(t *testing.T) {
 	require.Empty(t, p.events)
 	require.Equal(t, 1, p.detachCalls, "links must be detached once cancellation is observed")
 	require.False(t, p.reportAtDetach, "links must be detached before the report is written")
-	require.FileExists(t, ReportFileName)
-	report, err := os.ReadFile(ReportFileName)
-	require.NoError(t, err)
-	for _, entry := range lifecycleEntries {
-		require.Contains(t, string(report), entry.Name)
+	report := readReport(t, ReportFileName)
+	require.Len(t, report.Functions, len(lifecycleEntries))
+	for _, fn := range report.Functions {
+		require.True(t, fn.Hit, "%s must be reported as hit", fn.Name)
 	}
 	require.True(t, p.modClosed)
 }

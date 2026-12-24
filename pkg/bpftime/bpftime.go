@@ -64,11 +64,8 @@ const (
 	agentMemfdName         = "bpftime-agent"
 	agentTempPattern       = "bpftime-agent-*.so"
 
-	// bpftime reads the shared memory name from this variable
-	// (runtime/src/bpftime_config.cpp) into a 256-byte buffer.
-	envGlobalShmName = "BPFTIME_GLOBAL_SHM_NAME"
-	defaultShmName   = "bpftime_maps_shm"
-	maxShmNameLen    = 255
+	// bpftime reads the shared memory name (shm.go) into a 256-byte buffer.
+	maxShmNameLen = 255
 )
 
 // errNoCgo refuses a build that checkDynamicallyLinked accepts when it is a
@@ -90,12 +87,7 @@ func CheckLifecycleLock() error {
 		return nil
 	}
 
-	name, ok := os.LookupEnv(envGlobalShmName)
-	if !ok {
-		name = defaultShmName
-	}
-
-	return checkLockFile(lockFilePath(name), openLockFile)
+	return checkLockFile(lockFilePath(ShmName(os.LookupEnv)), os.Geteuid(), openLockFile)
 }
 
 // lockFilePath mirrors shm_lifecycle_lock in bpftime's
@@ -133,8 +125,9 @@ func openLockFile(path string) error {
 }
 
 // checkLockFile opens path only when it exists, so that bpftime stays the one
-// that creates it.
-func checkLockFile(path string, open func(string) error) error {
+// that creates it. A permission error on a file that does not belong to euid
+// is the fs.protected_regular refusal, so only that one names the owner.
+func checkLockFile(path string, euid int, open func(string) error) error {
 	fi, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -144,12 +137,14 @@ func checkLockFile(path string, open func(string) error) error {
 	}
 
 	if err := open(path); err != nil {
-		owner := "another user"
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-			owner = fmt.Sprintf("uid %d", st.Uid)
+		err = fmt.Errorf("cannot open bpftime lock file %s: %w", path, err)
+		// os.ErrPermission matches EACCES and EPERM.
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if ok && int(st.Uid) != euid && errors.Is(err, os.ErrPermission) {
+			return fmt.Errorf("%w: it is owned by uid %d; remove it or run xcover as that user", err, st.Uid)
 		}
 
-		return fmt.Errorf("cannot open bpftime lock file %s: %w: it is owned by %s; remove it or run xcover as that user", path, err, owner)
+		return err
 	}
 
 	return nil

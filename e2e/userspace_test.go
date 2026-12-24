@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -242,7 +243,9 @@ func runUserspaceSession(t *testing.T, xcover, workDir string, env, runArgs []st
 	startXcoverDaemonEnv(t, xcover, workDir, env, append(runArgs, "--userspace-bpf"))
 
 	// Output keeps stderr out of the path that `agent extract` prints.
-	out, err := exec.Command(xcover, "agent", "extract").Output()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, xcover, "agent", "extract").Output()
 	if err != nil {
 		t.Fatalf("%s agent extract failed: %v", xcover, err)
 	}

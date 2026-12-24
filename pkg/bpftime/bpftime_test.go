@@ -142,7 +142,7 @@ func TestCheckLockFile(t *testing.T) {
 	t.Run("an absent file passes and is not created", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "absent.lock")
 
-		require.NoError(t, checkLockFile(path, openLockFile))
+		require.NoError(t, checkLockFile(path, os.Geteuid(), openLockFile))
 		require.NoFileExists(t, path)
 	})
 
@@ -150,20 +150,35 @@ func TestCheckLockFile(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "present.lock")
 		require.NoError(t, os.WriteFile(path, nil, 0o666))
 
-		require.NoError(t, checkLockFile(path, openLockFile))
+		require.NoError(t, checkLockFile(path, os.Geteuid(), openLockFile))
 	})
 
 	// EACCES from fs.protected_regular needs root and a file owned by
-	// another user, so the open is injected.
-	t.Run("an open error names the file and its owner", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "denied.lock")
-		require.NoError(t, os.WriteFile(path, nil, 0o666))
+	// another user, so the open and the caller's uid are injected.
+	otherUID := os.Geteuid() + 1
+	for _, tc := range []struct {
+		name     string
+		euid     int
+		openErr  syscall.Errno
+		wantHint bool
+	}{
+		{"EACCES on another user's file names the owner", otherUID, syscall.EACCES, true},
+		{"EPERM on another user's file names the owner", otherUID, syscall.EPERM, true},
+		{"EACCES on the caller's own file gives no hint", os.Geteuid(), syscall.EACCES, false},
+		{"another error on another user's file gives no hint", otherUID, syscall.EMFILE, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "denied.lock")
+			require.NoError(t, os.WriteFile(path, nil, 0o666))
 
-		err := checkLockFile(path, func(string) error { return syscall.EACCES })
+			err := checkLockFile(path, tc.euid, func(string) error { return tc.openErr })
 
-		require.ErrorIs(t, err, syscall.EACCES)
-		require.EqualError(t, err, fmt.Sprintf(
-			"cannot open bpftime lock file %s: permission denied: it is owned by uid %d; remove it or run xcover as that user",
-			path, os.Getuid()))
-	})
+			want := fmt.Sprintf("cannot open bpftime lock file %s: %s", path, tc.openErr)
+			if tc.wantHint {
+				want += fmt.Sprintf(": it is owned by uid %d; remove it or run xcover as that user", os.Geteuid())
+			}
+			require.ErrorIs(t, err, tc.openErr)
+			require.EqualError(t, err, want)
+		})
+	}
 }

@@ -22,8 +22,9 @@ import (
 
 // fakeProbe satisfies Probe without a BPF-capable kernel. InitEventBuf hands
 // out events so tests can feed the pipeline directly. onDetach, when set,
-// runs inside DetachLinks so a test can emulate records that land after the
-// uprobes are detached.
+// runs inside DetachLinks. onDrain, when set, runs inside DrainEventBuf so a
+// test can emulate records that are still in the ring when the poll loop
+// stops.
 type fakeProbe struct {
 	initErr   error
 	attachErr error
@@ -33,6 +34,9 @@ type fakeProbe struct {
 	// pollGate, when set, blocks PollEventBuf until it is closed.
 	pollGate chan struct{}
 	onDetach func()
+	onDrain  func()
+	// drainErr is what DrainEventBuf returns.
+	drainErr error
 	drops    uint64
 	// pidFilterErr is what CheckPIDFilter returns.
 	pidFilterErr error
@@ -64,6 +68,13 @@ func (p *fakeProbe) PollEventBuf() error {
 		<-p.pollGate
 	}
 	return p.pollErr
+}
+
+func (p *fakeProbe) DrainEventBuf() error {
+	if p.onDrain != nil {
+		p.onDrain()
+	}
+	return p.drainErr
 }
 
 func (p *fakeProbe) CheckPIDFilter() error {
@@ -156,43 +167,31 @@ func TestRun_AttachFailure(t *testing.T) {
 
 // TestRun_DrainsBufferedEventsOnCancel asserts that on cancellation the
 // uprobes are detached before the report is written, and that both the
-// events already buffered and those that land shortly after the detach are
-// acked before Run returns.
+// events already buffered and those only the final drain of the ring
+// delivers are acked before Run returns. The events channel is full when the
+// drain starts, so the drain completes only if the consumer is still
+// receiving.
 func TestRun_DrainsBufferedEventsOnCancel(t *testing.T) {
 	const (
 		buffered = 300
 		late     = 3
-		// Late events are delivered lateDelay after the detach; the quiet
-		// period is an order of magnitude longer so a slow scheduler cannot
-		// end the drain first.
-		lateDelay = 50 * time.Millisecond
 	)
-
-	origQuiet := drainQuietPeriod
-	drainQuietPeriod = 10 * lateDelay
-	t.Cleanup(func() { drainQuietPeriod = origQuiet })
 
 	origReport := ReportFileName
 	ReportFileName = filepath.Join(t.TempDir(), "report.json")
 	t.Cleanup(func() { ReportFileName = origReport })
 
-	// Encoded up front: the goroutine below may outlive the test if the drain
-	// ended early, and require must not be called from it after that.
+	p := &fakeProbe{events: make(chan []byte, buffered)}
 	lateEvents := make([][]byte, 0, late)
 	for i := range late {
 		lateEvents = append(lateEvents, encodeEvent(t, cookie(lifecycleEntries[i%len(lifecycleEntries)].Offset)))
 	}
-
-	p := &fakeProbe{events: make(chan []byte, buffered+late)}
-	// Emulate records still in the kernel ring at detach time: they surface
-	// through the poll callback only after the links are gone.
-	p.onDetach = func() {
-		go func() {
-			time.Sleep(lateDelay)
-			for _, ev := range lateEvents {
-				p.events <- ev
-			}
-		}()
+	// Emulate records still in the ring when the poll loop stops: only the
+	// final drain delivers them.
+	p.onDrain = func() {
+		for _, ev := range lateEvents {
+			p.events <- ev
+		}
 	}
 	tracer, _ := newLifecycleTracer(t, p)
 	tracer.report = true
@@ -205,8 +204,7 @@ func TestRun_DrainsBufferedEventsOnCancel(t *testing.T) {
 	for range buffered {
 		p.events <- encodeEvent(t, cookie(lifecycleEntries[len(lifecycleEntries)-1].Offset))
 	}
-	// Cancel before Run consumes anything so the whole batch goes through the
-	// drain path rather than the steady-state loop.
+	// Cancel before Run consumes anything so the drain meets a full channel.
 	cancel()
 
 	done := make(chan error, 1)
@@ -225,7 +223,41 @@ func TestRun_DrainsBufferedEventsOnCancel(t *testing.T) {
 	require.Equal(t, 1, p.detachCalls, "links must be detached once cancellation is observed")
 	require.False(t, p.reportAtDetach, "links must be detached before the report is written")
 	require.FileExists(t, ReportFileName)
+	report, err := os.ReadFile(ReportFileName)
+	require.NoError(t, err)
+	for _, entry := range lifecycleEntries {
+		require.Contains(t, string(report), entry.Name)
+	}
 	require.True(t, p.modClosed)
+}
+
+// TestRun_DrainErrorEndsRun asserts that a failed final drain of the ring
+// is returned by Run after the report was written: that report is short.
+func TestRun_DrainErrorEndsRun(t *testing.T) {
+	origReport := ReportFileName
+	ReportFileName = filepath.Join(t.TempDir(), "report.json")
+	t.Cleanup(func() { ReportFileName = origReport })
+
+	drainErr := errors.New("ring_buffer__consume failed")
+	p := &fakeProbe{events: make(chan []byte, 1), drainErr: drainErr}
+	tracer, _ := newLifecycleTracer(t, p)
+	tracer.report = true
+
+	ctx, cancel := context.WithCancel(t.Context())
+	require.NoError(t, tracer.Init(ctx))
+	cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- tracer.Run(ctx) }()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, drainErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after context cancellation")
+	}
+
+	require.FileExists(t, ReportFileName)
 }
 
 // TestInit_ProbeFailureShutsDownListener asserts that a probe Init failure
@@ -241,17 +273,10 @@ func TestInit_ProbeFailureShutsDownListener(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
-// TestDrainEvents_ObservesChannelEmptyBeforeReturn asserts that drainEvents
-// never returns while events are still buffered, even when the quiet timer
-// has already fired: with a zero quiet period both select cases are ready
-// on the first iteration, so any early exit on the timer branch shows up as
-// a missed event.
-func TestDrainEvents_ObservesChannelEmptyBeforeReturn(t *testing.T) {
+// TestDrainEvents_EmptiesChannel asserts that drainEvents handles every
+// buffered event and returns once the channel is empty.
+func TestDrainEvents_EmptiesChannel(t *testing.T) {
 	const buffered = 300
-
-	origQuiet := drainQuietPeriod
-	drainQuietPeriod = 0
-	t.Cleanup(func() { drainQuietPeriod = origQuiet })
 
 	events := make(chan []byte, buffered)
 	for i := range buffered {
@@ -299,17 +324,11 @@ func TestRun_WarnsOnThreadPIDFilter(t *testing.T) {
 
 // TestRun_WarnsOnNoHits pins the wiring of the no-hits
 // warning: Run emits it once before the report when a userspace mode session
-// acked nothing, decides after the drain, so an event that only surfaces
-// once the links are detached counts as a hit, and stays silent after a poll
+// acked nothing, decides after the drain, so an event that only the final
+// drain of the ring delivers counts as a hit, and stays silent after a poll
 // failure, which already explains the missing hits. Deleting or moving the
 // call site leaves TestWarnNoHits green.
 func TestRun_WarnsOnNoHits(t *testing.T) {
-	const lateDelay = 20 * time.Millisecond
-
-	origQuiet := drainQuietPeriod
-	drainQuietPeriod = 10 * lateDelay
-	t.Cleanup(func() { drainQuietPeriod = origQuiet })
-
 	pollErr := errors.New("epoll_wait failed")
 	for _, tt := range []struct {
 		name      string
@@ -324,20 +343,16 @@ func TestRun_WarnsOnNoHits(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p := &fakeProbe{events: make(chan []byte, 1), pollErr: tt.pollErr}
-			// Encoded up front: require must not run in the goroutine below.
 			lateEvents := make([][]byte, 0, tt.late)
 			for i := range tt.late {
 				lateEvents = append(lateEvents, encodeEvent(t, cookie(lifecycleEntries[i].Offset)))
 			}
-			// The event lands after the links are detached, inside the drain
-			// window, so a decision taken before the drain would miss it.
-			p.onDetach = func() {
-				go func() {
-					time.Sleep(lateDelay)
-					for _, ev := range lateEvents {
-						p.events <- ev
-					}
-				}()
+			// The event is delivered by the final drain, so a decision taken
+			// before it would miss it.
+			p.onDrain = func() {
+				for _, ev := range lateEvents {
+					p.events <- ev
+				}
 			}
 			tracer, _ := newLifecycleTracer(t, p)
 			// The healthcheck listener logs from its own goroutine, so the
@@ -373,10 +388,6 @@ func TestRun_WarnsOnNoHits(t *testing.T) {
 // with that error without waiting for cancellation, after the events already
 // buffered were acked, the links detached and the report written.
 func TestRun_PollErrorEndsRun(t *testing.T) {
-	origQuiet := drainQuietPeriod
-	drainQuietPeriod = 10 * time.Millisecond
-	t.Cleanup(func() { drainQuietPeriod = origQuiet })
-
 	origReport := ReportFileName
 	ReportFileName = filepath.Join(t.TempDir(), "report.json")
 	t.Cleanup(func() { ReportFileName = origReport })
@@ -408,15 +419,9 @@ func TestRun_PollErrorEndsRun(t *testing.T) {
 }
 
 // TestRun_PollErrorDuringDrainEndsRun asserts that a poll failure that only
-// happens after cancellation was observed, while the consumer drains, is
-// still returned by Run: the report it writes is short.
+// happens after cancellation was observed is still returned by Run: the
+// report it writes is short.
 func TestRun_PollErrorDuringDrainEndsRun(t *testing.T) {
-	// Long enough for the poller goroutine to deliver its error before the
-	// drain ends.
-	origQuiet := drainQuietPeriod
-	drainQuietPeriod = 200 * time.Millisecond
-	t.Cleanup(func() { drainQuietPeriod = origQuiet })
-
 	origReport := ReportFileName
 	ReportFileName = filepath.Join(t.TempDir(), "report.json")
 	t.Cleanup(func() { ReportFileName = origReport })
@@ -424,7 +429,7 @@ func TestRun_PollErrorDuringDrainEndsRun(t *testing.T) {
 	pollErr := errors.New("epoll_wait failed")
 	p := &fakeProbe{events: make(chan []byte, 1), pollErr: pollErr, pollGate: make(chan struct{})}
 	// DetachLinks runs once cancellation was observed, so the poll can only
-	// fail inside the drain window.
+	// fail during shutdown.
 	p.onDetach = func() { close(p.pollGate) }
 	tracer, _ := newLifecycleTracer(t, p)
 	tracer.report = true

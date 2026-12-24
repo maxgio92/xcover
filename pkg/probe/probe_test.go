@@ -274,6 +274,10 @@ type fakeEvtBuf struct {
 	polls  int
 	result func(poll int) (int, error)
 	onPoll func(poll int)
+
+	consumes      int
+	consumeErr    error
+	consumeResult func(consume int) int
 }
 
 func (f *fakeEvtBuf) Poll(int) (int, error) {
@@ -285,6 +289,16 @@ func (f *fakeEvtBuf) Poll(int) (int, error) {
 		return 0, nil
 	}
 	return f.result(f.polls)
+}
+
+// Consume counts its calls and returns consumeErr, with the record count
+// consumeResult scripts for that call, if set.
+func (f *fakeEvtBuf) Consume() (int, error) {
+	f.consumes++
+	if f.consumeResult == nil {
+		return 0, f.consumeErr
+	}
+	return f.consumeResult(f.consumes), f.consumeErr
 }
 
 // newEvtBufProbe returns a probe whose poll loop the tests drive with a
@@ -408,4 +422,159 @@ func TestPollEventBufError(t *testing.T) {
 		require.ErrorContains(t, err, "error polling ring buffer events")
 		require.Equal(t, 3, rb.polls)
 	}
+}
+
+// TestDrainEventBuf checks that the final drain waits for a running poll,
+// consumes the ring, once in kernel mode, and ends the poll loop without
+// closing evtBufStop, which would cancel the callbacks delivering the
+// consumed records.
+func TestDrainEventBuf(t *testing.T) {
+	for _, userspace := range []bool{false, true} {
+		var opts []Option
+		if userspace {
+			opts = append(opts, WithUserspaceBPF())
+		}
+		p := newEvtBufProbe(t, opts...)
+		polling := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		rb := &fakeEvtBuf{
+			result: func(int) (int, error) { return 1, nil },
+			onPoll: func(int) {
+				once.Do(func() {
+					close(polling)
+					<-release
+				})
+			},
+		}
+
+		pollDone := make(chan error, 1)
+		go func() { pollDone <- p.pollEventBuf(rb) }()
+		<-polling
+
+		drainDone := make(chan error, 1)
+		go func() { drainDone <- p.drainEventBuf(rb) }()
+		select {
+		case <-drainDone:
+			t.Fatal("drain consumed while a poll was running")
+		case <-time.After(20 * time.Millisecond):
+		}
+		close(release)
+
+		for _, done := range []chan error{drainDone, pollDone} {
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("drain or poll loop did not return")
+			}
+		}
+		if userspace {
+			require.Greater(t, rb.consumes, 1)
+		} else {
+			require.Equal(t, 1, rb.consumes)
+		}
+		require.Equal(t, 1, rb.polls, "no poll may start once the drain was requested")
+		select {
+		case <-p.evtBufStop:
+			t.Fatal("drain must leave evtBufStop open")
+		default:
+		}
+	}
+
+	// Under bpftime a record reserved but not yet submitted makes Consume
+	// return (0, nil) while committed records sit behind it.
+	t.Run("userspace mode consumes past a busy record", func(t *testing.T) {
+		const busy, late = 3, 6
+		p := newEvtBufProbe(t, WithUserspaceBPF())
+		var lastRecord time.Time
+		rb := &fakeEvtBuf{consumeResult: func(consume int) int {
+			if consume != busy+1 && consume != late {
+				return 0
+			}
+			lastRecord = time.Now()
+			return 2
+		}}
+
+		require.NoError(t, p.drainEventBuf(rb))
+		require.Greater(t, rb.consumes, late)
+		require.GreaterOrEqual(t, time.Since(lastRecord), evtRingBufDrainQuietPeriod)
+	})
+
+	// A poll that outlasts the quiet period leaves the drain one Consume: had
+	// the clock started after the lock, the drain would wait the period again.
+	t.Run("userspace mode counts the wait for a running poll as quiet", func(t *testing.T) {
+		p := newEvtBufProbe(t, WithUserspaceBPF())
+		polling := make(chan struct{})
+		release := make(chan struct{})
+		rb := &fakeEvtBuf{onPoll: func(int) {
+			close(polling)
+			<-release
+		}}
+
+		pollDone := make(chan error, 1)
+		go func() { pollDone <- p.pollEventBuf(rb) }()
+		<-polling
+
+		drainDone := make(chan error, 1)
+		go func() { drainDone <- p.drainEventBuf(rb) }()
+		require.Eventually(t, p.evtBufDrained.Load, 5*time.Second, time.Millisecond)
+		time.Sleep(evtRingBufDrainQuietPeriod)
+		close(release)
+
+		require.NoError(t, <-drainDone)
+		require.NoError(t, <-pollDone)
+		require.Equal(t, 1, rb.consumes)
+	})
+
+	// A running poll that delivers records earns no quiet credit: one
+	// Consume would stop at a record reserved but not yet submitted.
+	t.Run("userspace mode restarts the quiet period after a running poll with records", func(t *testing.T) {
+		p := newEvtBufProbe(t, WithUserspaceBPF())
+		polling := make(chan struct{})
+		release := make(chan struct{})
+		var polled time.Time
+		rb := &fakeEvtBuf{
+			result: func(int) (int, error) {
+				polled = time.Now()
+				return 1, nil
+			},
+			onPoll: func(int) {
+				close(polling)
+				<-release
+			},
+		}
+
+		pollDone := make(chan error, 1)
+		go func() { pollDone <- p.pollEventBuf(rb) }()
+		<-polling
+
+		drainDone := make(chan error, 1)
+		go func() { drainDone <- p.drainEventBuf(rb) }()
+		require.Eventually(t, p.evtBufDrained.Load, 5*time.Second, time.Millisecond)
+		time.Sleep(evtRingBufDrainQuietPeriod)
+		close(release)
+
+		require.NoError(t, <-drainDone)
+		require.NoError(t, <-pollDone)
+		require.Greater(t, rb.consumes, 1)
+		require.GreaterOrEqual(t, time.Since(polled), evtRingBufDrainQuietPeriod)
+	})
+
+	t.Run("kernel mode consumes once", func(t *testing.T) {
+		p := newEvtBufProbe(t)
+		rb := &fakeEvtBuf{consumeResult: func(int) int { return 0 }}
+
+		require.NoError(t, p.drainEventBuf(rb))
+		require.Equal(t, 1, rb.consumes)
+	})
+
+	t.Run("consume error", func(t *testing.T) {
+		p := newEvtBufProbe(t)
+		rb := &fakeEvtBuf{consumeErr: &libbpf.Error{Op: "ring_buffer__consume", Errno: unix.EINVAL}}
+
+		err := p.drainEventBuf(rb)
+		require.ErrorIs(t, err, unix.EINVAL)
+		require.ErrorContains(t, err, "error consuming ring buffer events")
+	})
 }

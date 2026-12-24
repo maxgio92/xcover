@@ -167,11 +167,20 @@ in the `ack` map.
 ### 7. Report
 
 On `SIGINT` or `SIGTERM` the tracer first destroys the links, which detaches the
-probes so no new events are produced. It then keeps consuming the event channel
-until no event has arrived for 150 ms (`drainQuietPeriod`) and writes
-`xcover-report.json` in the current directory when `--report` is true. The quiet
-period is a heuristic, not a completion signal; the comment on
-`drainQuietPeriod` in `tracer.go` states what it does not guarantee. After the
+probes. `Probe.DrainEventBuf` then ends the poll loop and reads the records
+still in the ring buffer with `ring_buffer__consume`, while the consumer
+goroutine is still receiving. In kernel mode link release waits for running
+handlers, so no new events are produced and one consume reads every record.
+With `--userspace-bpf` detach does not stop the writers: closing a link only
+clears its slot in bpftime's shared memory, and the agent in the traced process
+keeps running the program. A consume also stops, without error, at a record
+that is reserved but not yet submitted, and leaves the committed records behind
+it unread. So in that mode the drain repeats the consume until no record has
+arrived for 150 ms (`evtRingBufDrainQuietPeriod`). That quiet period is a
+heuristic, not a completion signal: a writer held between reserve and submit
+for longer loses its record and those behind it. The
+consumer empties the event channel and the tracer writes `xcover-report.json`
+in the current directory when `--report` is true. After the
 drain, `warnDrops` reads the `drops` counter through `Probe.Drops` and logs a
 warning when it is not zero, whether or not `--report` is set. The warning
 names both causes and their remedies: a full ring buffer (raise

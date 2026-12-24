@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gobpfgo/gobpfgo/bpf"
@@ -33,8 +34,13 @@ const (
 	// poll: under bpftime epoll_wait is a seccomp round trip that returns at
 	// the first record, so without it the reader never sleeps while they arrive.
 	evtRingBufPollPause = time.Millisecond
-	seenFuncsBPFMapName = "seen_funcs"
-	dropsBPFMapName     = "drops"
+	// evtRingBufDrainQuietPeriod is how long the userspace mode drain keeps
+	// consuming after the last record before it gives up. It is a heuristic:
+	// a writer held between reserve and submit for longer loses its record
+	// and the ones committed behind it.
+	evtRingBufDrainQuietPeriod = 150 * time.Millisecond
+	seenFuncsBPFMapName        = "seen_funcs"
+	dropsBPFMapName            = "drops"
 
 	// maxRingBufSize is the largest events ring buffer the kernel accepts:
 	// max_entries is a __u32 that must be a power of two.
@@ -51,11 +57,17 @@ type Probe struct {
 
 	EvtBuf *bpf.RingBuffer
 
-	// evtBufMu serialises Poll and Close on EvtBuf: Close unmaps the ring a
-	// running Poll reads. evtBufStop is closed by CloseEventBuf to end the
-	// poll loop and release a sample callback blocked on a full channel.
-	evtBufMu   sync.Mutex
-	evtBufStop chan struct{}
+	// evtBufMu serialises Poll, Consume and Close on EvtBuf: the reader is
+	// not safe for concurrent use and Close unmaps the ring the other two
+	// read. evtBufStop is closed by CloseEventBuf to end the poll loop and
+	// release a sample callback blocked on a full channel. evtBufDrained is
+	// set by DrainEventBuf to end the poll loop while callbacks still
+	// deliver. evtBufLastRecord, guarded by evtBufMu, is when a poll last
+	// returned records.
+	evtBufMu         sync.Mutex
+	evtBufStop       chan struct{}
+	evtBufDrained    atomic.Bool
+	evtBufLastRecord time.Time
 
 	userspaceBPF bool
 	funcCount    int
@@ -389,8 +401,9 @@ type evtBufPoller interface {
 	Poll(timeoutMS int) (int, error)
 }
 
-// PollEventBuf polls the events ring buffer until CloseEventBuf is called,
-// which returns nil, or a poll fails, which returns that error. A poll that
+// PollEventBuf polls the events ring buffer until DrainEventBuf or
+// CloseEventBuf is called, which returns nil, or a poll fails, which returns
+// that error. A poll that
 // times out or is interrupted by a signal is retried. In userspace mode it
 // waits evtRingBufPollPause after a poll that returned records. It blocks, so
 // it is meant to run in its own goroutine, after InitEventBuf.
@@ -401,6 +414,10 @@ func (p *Probe) PollEventBuf() error {
 func (p *Probe) pollEventBuf(rb evtBufPoller) error {
 	for {
 		p.evtBufMu.Lock()
+		if p.evtBufDrained.Load() {
+			p.evtBufMu.Unlock()
+			return nil
+		}
 		select {
 		case <-p.evtBufStop:
 			p.evtBufMu.Unlock()
@@ -408,6 +425,9 @@ func (p *Probe) pollEventBuf(rb evtBufPoller) error {
 		default:
 		}
 		n, err := rb.Poll(evtRingBufPollTimeout)
+		if n > 0 {
+			p.evtBufLastRecord = time.Now()
+		}
 		p.evtBufMu.Unlock()
 
 		if p.userspaceBPF && err == nil && n > 0 {
@@ -435,6 +455,62 @@ func (p *Probe) pollEventBuf(rb evtBufPoller) error {
 	}
 }
 
+// evtBufConsumer is the part of *bpf.RingBuffer the final drain uses.
+type evtBufConsumer interface {
+	Consume() (int, error)
+}
+
+// DrainEventBuf ends the poll loop and delivers the records still in the
+// ring to the events channel with Consume, which reads the ring without
+// waiting on epoll. Once it returns nothing sends on the events channel
+// again. The caller detaches the uprobes first and keeps receiving from the
+// events channel, because delivery blocks while the channel is full.
+//
+// In kernel mode link release waits for running handlers, so the ring is no
+// longer written and one Consume reads every record. Under bpftime it is
+// still written: closing a link only clears its shared memory slot and the
+// agent in the traced process keeps running the program. Consume also stops
+// without error at a record that is reserved but not yet submitted, hiding
+// the committed ones behind it. So userspace mode repeats Consume until
+// evtRingBufDrainQuietPeriod passes without a record, which is not a
+// completion signal.
+func (p *Probe) DrainEventBuf() error {
+	return p.drainEventBuf(p.EvtBuf)
+}
+
+func (p *Probe) drainEventBuf(rb evtBufConsumer) error {
+	// Set before taking the lock so a poll loop that wins the lock again
+	// returns instead of polling for another timeout.
+	p.evtBufDrained.Store(true)
+	// Started before taking the lock so the wait for a running poll that
+	// returns no record counts toward the quiet period instead of adding to
+	// it. A poll that returned records restarts the period: its callbacks
+	// can hold the lock past the period, and one Consume stops at a
+	// reserved record.
+	lastRecord := time.Now()
+	p.evtBufMu.Lock()
+	defer p.evtBufMu.Unlock()
+	if p.evtBufLastRecord.After(lastRecord) {
+		lastRecord = p.evtBufLastRecord
+	}
+
+	for {
+		n, err := rb.Consume()
+		if err != nil {
+			return errors.Wrapf(err, "error consuming ring buffer %s", evtRingBufBPFMapName)
+		}
+		if !p.userspaceBPF {
+			return nil
+		}
+		if n > 0 {
+			lastRecord = time.Now()
+		} else if time.Since(lastRecord) >= evtRingBufDrainQuietPeriod {
+			return nil
+		}
+		time.Sleep(evtRingBufPollPause)
+	}
+}
+
 // CloseEventBuf stops the poll loop and closes the ring buffer reader. Events
 // still in the ring are discarded; the events channel is left open, so a
 // receiver never observes a close.
@@ -445,8 +521,9 @@ func (p *Probe) CloseEventBuf() {
 	p.EvtBuf.Close()
 }
 
-// DetachLinks destroys all BPF links, detaching the uprobes so no new events
-// are produced. Links must be explicitly destroyed because AttachUprobeMulti
+// DetachLinks destroys all BPF links, detaching the uprobes. In kernel mode
+// no new events are produced once it returns; under bpftime the agent keeps
+// writing, see DrainEventBuf. Links must be explicitly destroyed because AttachUprobeMulti
 // and AttachUprobeOpts both return a Link that is the sole owner of the
 // uprobe attachment - closing the module alone does not detach the probes.
 // It is safe to call more than once; CloseBPFMod calls it as well.

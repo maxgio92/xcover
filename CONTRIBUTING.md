@@ -89,6 +89,8 @@ sudo env XCOVER_E2E_BIN="$PWD/xcover" XCOVER_E2E_REQUIRE=1 /tmp/xcover-e2e.test 
 without root, against an existing `./xcover-userspace` (see
 [docs/userspace-bpf.md](docs/userspace-bpf.md) for the build). The other e2e
 recipes skip those tests, because they do not set `XCOVER_E2E_USERSPACE_BIN`.
+The CI `e2e-userspace` job builds the bpftime libraries and
+`xcover-userspace`, then runs this target as the runner user.
 
 Any xcover error past the preconditions, including a denied BPF load, fails
 the test. A green run without root and without the variable proves little;
@@ -164,7 +166,9 @@ carry the upstream fix (6.6.35, 6.9.5, 6.10 or newer), so a `SKIP` line for
 ## Lint
 
 CI runs `gofmt -l .`, `go mod verify`, and `go vet` for the default, `e2e`,
-`e2etest`, `integration` and `docs` build tags. Run `gofmt -w .` before pushing.
+`e2etest`, `integration` and `docs` build tags. The `e2e-userspace` job vets
+the `userspace` tag, which needs the bpftime libraries. Run `gofmt -w .`
+before pushing.
 
 ## Documentation
 

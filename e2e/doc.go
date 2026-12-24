@@ -21,13 +21,14 @@
 // make xcover-userspace builds, from XCOVER_E2E_USERSPACE_BIN. They need no
 // root. They skip when the variable is unset, when running as root (the
 // result then depends on who created bpftime's lock file in /tmp, see
-// docs/userspace-bpf.md), when
-// stale /tmp/xcover.{pid,sock} or /dev/shm/bpftime_maps_shm files exist, when
-// /tmp/xcover.log is not writable, or when cc is missing. XCOVER_E2E_REQUIRE does not change that,
+// docs/userspace-bpf.md), when stale /tmp/xcover.{pid,sock} or
+// /dev/shm/bpftime_maps_shm files exist, when /tmp/xcover.log is not
+// writable, or when cc is missing. XCOVER_E2E_REQUIRE does not change that,
 // because the jobs that set it have no userspace binary;
 // XCOVER_E2E_USERSPACE_REQUIRE=1 turns those skips into failures instead
-// (make test-e2e-userspace sets both variables). The tests compile their C
-// fixtures with cc and do not read XCOVER_E2E_FIXTURES.
+// (make test-e2e-userspace sets both variables, and the CI e2e-userspace job
+// runs that target as the runner user). The tests compile their C fixtures
+// with cc and do not read XCOVER_E2E_FIXTURES.
 //
 // # Feature matrix
 //
@@ -52,7 +53,7 @@
 //	--verbose              TestVerboseLogsFunctionNames (verbose_test.go)
 //	--skip-preflight       no e2e: unit tests in internal/preflight
 //	--ringbuf-size         TestRingBufSizeSmall and TestRingBufSizeOnePageWarnsDrops (ringbuf_size_test.go); the one-page scenario pauses the daemon with SIGSTOP while the fixture runs so the page fills, and skips with plain t.Skipf on pages above 4 KiB, so XCOVER_E2E_REQUIRE=1 does not fail it
-//	--userspace-bpf        TestUserspacePathForms, TestUserspaceReportsHitAndNotHit and TestUserspaceReportsEveryFunctionUnderLoad (userspace_test.go); not in CI, they skip without XCOVER_E2E_USERSPACE_BIN
+//	--userspace-bpf        TestUserspacePathForms, TestUserspaceReportsHitAndNotHit and TestUserspaceReportsEveryFunctionUnderLoad (userspace_test.go); they run in the CI e2e-userspace job and skip without XCOVER_E2E_USERSPACE_BIN
 //
 // Commands:
 //
@@ -61,7 +62,7 @@
 //	wait                   every session test: startXcoverDaemon runs `wait --timeout=15s`
 //	status                 TestStatusReportsRunningThenStopped (daemon_lifecycle_test.go)
 //	merge                  TestMergeCombinesTwoSessionReports (merge_test.go)
-//	agent extract          every userspace test (runUserspaceSession in userspace_test.go); not in CI
+//	agent extract          every userspace test (runUserspaceSession in userspace_test.go)
 //
 // Failure paths:
 //

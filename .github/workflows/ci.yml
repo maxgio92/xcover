@@ -7,6 +7,8 @@ on:
   push:
     branches:
       - main
+      - dev/gobpfgo-migration
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -100,6 +102,7 @@ jobs:
 
       # The userspace tag is excluded: pkg/bpftime go:embeds the bpftime
       # shared libraries, so vet fails unless make bpftime-libs ran first.
+      # The e2e-userspace job vets it.
       - name: Vet (default, e2e, e2etest, integration and docs tags)
         run: |
           go vet ./... && go vet -tags e2e ./e2e/ && go vet -tags e2etest ./... && go vet -tags integration ./pkg/trace/ && go vet -tags docs ./docs/
@@ -264,6 +267,78 @@ jobs:
           # The single quotes are deliberate: the guest shell expands $PWD.
           # shellcheck disable=SC2016
           timeout 480 vimto -kernel :${{ matrix.kernel }} exec -- sh -c 'uname -r; id -u; XCOVER_E2E_BIN=$PWD/xcover XCOVER_E2E_REQUIRE=1 XCOVER_E2E_FIXTURES=$PWD/xcover-e2e-fixtures $PWD/xcover-e2e.test -test.v -test.count=1' </dev/null
+
+  # Builds the bpftime libraries and the userspace binary, then runs the
+  # userspace e2e tests as the runner user: the tests refuse to run as root.
+  # The bpftime build is not cached, so the job limit leaves room for it.
+  e2e-userspace:
+    name: E2E userspace
+    runs-on: ubuntu-24.04
+    needs: build
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'go.mod'
+
+      # clang and libbpf-dev compile the BPF object and gcc links the cgo
+      # binary. The rest builds bpftime: the list in its installation.md,
+      # with LLVM pinned to 18 as the Makefile expects, plus libzstd-dev.
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang \
+            llvm \
+            libbpf-dev \
+            gcc \
+            g++ \
+            make \
+            cmake \
+            git \
+            pkg-config \
+            libelf-dev \
+            zlib1g-dev \
+            libssl-dev \
+            libzstd-dev \
+            libboost-all-dev \
+            binutils-dev \
+            libyaml-cpp-dev \
+            llvm-18-dev
+
+      - name: Build bpftime libraries
+        run: make bpftime-libs
+
+      - name: Build xcover-userspace
+        run: make xcover-userspace
+
+      - name: Verify build artifacts
+        run: |
+          ls -lh xcover-userspace
+          file xcover-userspace
+          ./xcover-userspace --help
+
+      # The second line vets the cgo-free flavor, which swaps in nocgo.go.
+      - name: Vet (userspace tag)
+        run: |
+          go vet -tags userspace ./...
+          CGO_ENABLED=0 go vet -tags userspace ./pkg/bpftime/ ./pkg/cmd/...
+
+      # No other job compiles the userspace-tagged tests.
+      - name: Run userspace-tagged unit tests
+        run: |
+          go test -count=1 -tags userspace ./pkg/bpftime/... ./pkg/probe/... ./pkg/trace/... ./pkg/cmd/...
+          CGO_ENABLED=0 go test -count=1 -tags userspace ./pkg/bpftime/...
+
+      - name: Run userspace e2e tests
+        run: |
+          sudo rm -f /tmp/xcover.sock /tmp/xcover.pid /tmp/xcover.log
+          make test-e2e-userspace
 
   lint:
     name: Lint

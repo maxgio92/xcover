@@ -229,8 +229,8 @@ depends only on whether it uses the glibc dynamic linker.
 
 - Statically linked binaries (any libc, any language). No dynamic linker
   means `LD_PRELOAD` is ignored and the agent never loads.
-- Pure Go binaries (`CGO_ENABLED=0`). Go's internal linker produces a static
-  binary with no `ld.so` dependency.
+- Pure Go binaries (`CGO_ENABLED=0`) in the default build mode, where Go's
+  internal linker produces a static binary with no `ld.so` dependency.
 - musl-linked binaries (for example Alpine). The shipped agent is built
   against glibc and musl's loader fails to relocate it
   (`__libc_single_threaded`, `getcontext` and other glibc-only symbols are

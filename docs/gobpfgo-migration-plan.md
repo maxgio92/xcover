@@ -198,6 +198,20 @@ A few outlier samples cause the wide spreads on the branch side. The hit
 scenario at `N=10000` is the closest to significance and deserves a rerun on
 a quiet host before anyone calls it equal.
 
+That rerun on a quiet host (load below 2.2) used the same command in 4
+interleaved rounds, 20 samples per side:
+
+| Scenario | main (libbpfgo) | branch (gobpfgo) | Delta |
+|---|---|---|---|
+| Baseline | 1.590 ns ±33% | 1.375 ns ±26% | ~ (p=0.129) |
+| Idle | 1.490 ns ±17% | 1.770 ns ±19% | ~ (p=0.092) |
+| Hit | 3.803 µs ±7% | 3.869 µs ±2% | +1.75% (p=0.043) |
+| Miss | 5.635 µs ±4% | 5.894 µs ±4% | ~ (p=0.087) |
+
+The hit path is 1.75% slower on this branch, which is inside the spread of
+the `main` side. The kernel runs that path, and the loader has no part in it
+after attach, so the cause is unknown.
+
 Userspace mode, `make -C benchmark bench-userspace N=100 COUNT=5`, 3
 rounds, 15 samples per side:
 

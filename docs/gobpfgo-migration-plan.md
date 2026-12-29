@@ -212,6 +212,22 @@ The hit path is 1.75% slower on this branch, which is inside the spread of
 the `main` side. The kernel runs that path, and the loader has no part in it
 after attach, so the cause is unknown.
 
+In that rerun the two sides embedded different compiler builds of the BPF
+object. A second rerun with the same object on both sides, 4 interleaved
+rounds and 20 samples per side, shows no difference in any scenario:
+
+| Scenario | main (libbpfgo) | branch (gobpfgo) | Delta |
+|---|---|---|---|
+| Baseline | 1.630 ns ±29% | 1.750 ns ±17% | ~ (p=0.763) |
+| Idle | 1.615 ns ±18% | 1.685 ns ±33% | ~ (p=0.516) |
+| Hit | 4.543 µs ±1% | 4.539 µs ±0% | ~ (p=0.635) |
+| Miss | 7.103 µs ±3% | 7.119 µs ±5% | ~ (p=1.000) |
+
+`main` with the other object build does not differ from `main` with this one
+either (Hit p=0.286, Miss p=0.113), so the earlier 1.75% is best read as
+noise. Raw output is in
+`~/review-reports/2026-12-28-xcover-gobpfgo-kernel-same-object-raw/`.
+
 Userspace mode, `make -C benchmark bench-userspace N=100 COUNT=5`, 3
 rounds, 15 samples per side:
 

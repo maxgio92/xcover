@@ -7,9 +7,6 @@ on:
   push:
     branches:
       - main
-      - dev/gobpfgo-migration
-      - dev/gobpfgo-port
-      - dev/bpftime-rust
   workflow_dispatch:
 
 permissions:

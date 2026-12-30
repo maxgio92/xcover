@@ -288,6 +288,22 @@ p=0.357), and the hit path was 16% faster on this branch.
   gain but tripled the idle CPU cost, because the Go runtime's timer sleep
   also goes through the seccomp filter.
 
+A final comparison put `main` on the same bpftime (96a5860) with the same BPF
+object and the same benchmark harness, in 4 interleaved rounds with 20
+samples per side:
+
+| Functions | Scenario | main (libbpfgo) | branch (gobpfgo) | Delta |
+|---|---|---|---|---|
+| 100 | Hit | 175.0 ns ±4% | 177.4 ns ±2% | ~ (p=0.533) |
+| 100 | Miss | 1.009 µs ±4% | 0.948 µs ±4% | -6.05% (p=0.014) |
+| 10000 | Hit | 165.8 ns ±8% | 178.1 ns ±4% | ~ (p=0.351) |
+| 10000 | Miss | 1.432 µs ±7% | 1.520 µs ±2% | ~ (p=0.052) |
+
+With the bpftime commit, the BPF object and the harness held equal, the two
+loaders do not differ on the hit path, and the miss path is not slower on
+this branch. Raw output is in
+`~/review-reports/2026-12-30-xcover-step1-userspace-bench-raw/`.
+
 One branch sample at N=10000 reported 15.86 ns per call, which means the
 probes did not fire in that run although `xcover wait` had returned. Sixty
 back-to-back sessions of the branch binary alone did not repeat it. Two
@@ -314,6 +330,14 @@ removed and root runs first, root and user tracees both work. This comes from
 bpftime at 96a5860 and from the host setting, and the loader library plays no
 part in it. `xcover run --userspace-bpf` now checks the lock file before it
 starts and exits with an error that names the file and its owner.
+
+`main` with libbpfgo and the 96a5860 libraries behaves the same way: a run as
+one user traces, a root xcover with a user tracee records nothing, and a user
+xcover with a root tracee records nothing. On `main` those runs end with an
+empty report and no error. The shared memory file has mode 0644 on 96a5860
+and keeps its first owner, and without the lock file root ran on a file an
+unprivileged user had left. `xcover run --userspace-bpf` now also refuses a
+shared memory file that the current user does not own.
 
 The userspace binary needs cgo. A build with
 `CGO_ENABLED=0 go build -buildmode=pie -tags userspace` has a dynamic linker

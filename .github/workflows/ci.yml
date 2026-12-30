@@ -286,8 +286,9 @@ jobs:
           go-version-file: 'go.mod'
 
       # clang and libbpf-dev compile the BPF object and gcc links the cgo
-      # binary. The rest builds bpftime: the list in its installation.md,
-      # with LLVM pinned to 18 as the Makefile expects, plus libzstd-dev.
+      # binary. The rest builds the two bpftime libraries: gcc compiles
+      # their vendored C sources against the libelf and zlib headers, and
+      # curl and xz-utils fetch and unpack the Frida devkits.
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -296,19 +297,19 @@ jobs:
             llvm \
             libbpf-dev \
             gcc \
-            g++ \
             make \
-            cmake \
             git \
-            pkg-config \
+            curl \
+            xz-utils \
             libelf-dev \
-            zlib1g-dev \
-            libssl-dev \
-            libzstd-dev \
-            libboost-all-dev \
-            binutils-dev \
-            libyaml-cpp-dev \
-            llvm-18-dev
+            zlib1g-dev
+
+      # The pinned bpftime commit needs rustc 1.101 or later. rustup is
+      # preinstalled on the runner image.
+      - name: Set up Rust
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup default 1.101.0
 
       - name: Build bpftime libraries
         run: make bpftime-libs

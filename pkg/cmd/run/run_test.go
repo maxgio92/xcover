@@ -2,7 +2,6 @@ package run
 
 import (
 	"context"
-	"errors"
 	"math"
 	"os"
 	"os/exec"
@@ -19,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/maxgio92/xcover/internal/settings"
+	"github.com/maxgio92/xcover/pkg/bpftime"
 	"github.com/maxgio92/xcover/pkg/cmd/common"
 	"github.com/maxgio92/xcover/pkg/cmd/options"
 	"github.com/maxgio92/xcover/pkg/trace"
@@ -226,6 +226,40 @@ func TestOptionsValidate(t *testing.T) {
 	}
 }
 
+// TestOptionsValidateShmInReexecutedProcess proves validate leaves a segment
+// file it would refuse to the mapped check when the syscall server is loaded,
+// so the operator is told the file was already mapped.
+func TestOptionsValidateShmInReexecutedProcess(t *testing.T) {
+	name := "xcover-test-" + strconv.Itoa(os.Getpid())
+	path := filepath.Join("/dev/shm", name)
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Skipf("cannot create %s: %v", path, err)
+	}
+	t.Cleanup(func() { _ = os.Remove(path) })
+	// Group and other bits make the file one CheckShm refuses.
+	require.NoError(t, os.Chmod(path, 0o644))
+
+	t.Setenv("BPFTIME_SHM_MEMORY_MB", "50")
+	t.Setenv("BPFTIME_GLOBAL_SHM_NAME", name)
+	const untrusted = "treat this run as untrusted"
+
+	o := newTestOptions(t)
+	o.userspaceBPF = true
+
+	_, err := o.validate()
+	require.ErrorContains(t, err, "refusing the bpftime shared segment "+path)
+	require.NotContains(t, err.Error(), untrusted)
+
+	t.Setenv("XCOVER_BPFTIME_LOADED", "1")
+
+	_, err = o.validate()
+	require.NoError(t, err)
+
+	err = bpftime.CheckShm(os.LookupEnv, os.Geteuid(), true)
+	require.ErrorContains(t, err, "refusing the bpftime shared segment "+path)
+	require.ErrorContains(t, err, untrusted)
+}
+
 func TestParseRingBufSize(t *testing.T) {
 	accepted := []struct {
 		in   string
@@ -273,15 +307,6 @@ func TestParseRingBufSize(t *testing.T) {
 	}
 }
 
-// segmentInfo is the os.FileInfo of a regular file with the given size.
-type segmentInfo struct {
-	os.FileInfo
-	size int64
-}
-
-func (s segmentInfo) Size() int64       { return s.size }
-func (s segmentInfo) Mode() os.FileMode { return 0o644 }
-
 func TestValidateUserspaceRingBufSize(t *testing.T) {
 	env := func(kv map[string]string) func(string) (string, bool) {
 		return func(k string) (string, bool) {
@@ -293,60 +318,34 @@ func TestValidateUserspaceRingBufSize(t *testing.T) {
 	set := func(v string) func(string) (string, bool) {
 		return env(map[string]string{"BPFTIME_SHM_MEMORY_MB": v})
 	}
-	noSegment := func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
-	segment := func(size int64) func(string) (os.FileInfo, error) {
-		return func(string) (os.FileInfo, error) { return segmentInfo{size: size}, nil }
-	}
 	defaultPath := "/dev/shm/bpftime_maps_shm"
-	// exact is the byte count bpftime allocates for a 16MiB ring buffer.
-	exact := int64(2*(16<<20) + 2*os.Getpagesize())
 
 	tests := []struct {
-		name     string
-		size     uint32
-		env      func(string) (string, bool)
-		stat     func(string) (os.FileInfo, error)
-		wantPath string
-		wantErr  []string
+		name    string
+		size    uint32
+		env     func(string) (string, bool)
+		wantErr []string
 	}{
-		{"16MiB unset", 16 << 20, unset, noSegment, "", nil},
-		{"32MiB unset", 32 << 20, unset, noSegment, "", []string{"32MiB", "50 MiB", "BPFTIME_SHM_MEMORY_MB", "applies only when " + defaultPath + " is created"}},
-		{"32MiB with 128", 32 << 20, set("128"), noSegment, "", nil},
+		{"16MiB unset", 16 << 20, unset, nil},
+		{"32MiB unset", 32 << 20, unset, []string{"32MiB", "50 MiB", "BPFTIME_SHM_MEMORY_MB", "applies when bpftime creates " + defaultPath}},
+		{"32MiB with 128", 32 << 20, set("128"), nil},
 		// 16MiB needs twice its size plus two pages, so a 32 MiB segment is
 		// two pages short and 33 is the next whole MiB that fits.
-		{"16MiB with 32 is too small", 16 << 20, set("32"), noSegment, "", []string{"16MiB", "32 MiB"}},
-		{"16MiB with 33 fits", 16 << 20, set("33"), noSegment, "", nil},
-		{"1MiB with 0 clamps to 1", 1 << 20, set("0"), noSegment, "", []string{"1MiB", "1 MiB"}},
-		{"2GiB fits under a large value", 1 << 31, set("99999"), noSegment, "", nil},
-		{"32MiB with abc falls back", 32 << 20, set("abc"), noSegment, "", []string{"50 MiB"}},
-		{"16MiB with abc falls back", 16 << 20, set("abc"), noSegment, "", nil},
-		{"32MiB with empty falls back", 32 << 20, set(""), noSegment, "", []string{"50 MiB"}},
-		{"16MiB with empty falls back", 16 << 20, set(""), noSegment, "", nil},
-		{"leading space and trailing text still parse", 32 << 20, set(" 128MB"), noSegment, "", nil},
-		{"32MiB with overflow falls back", 32 << 20, set("99999999999999999999"), noSegment, "", []string{"50 MiB"}},
-		// An existing segment keeps its size: the env value is ignored in both
-		// directions.
-		{"32MiB with 128 but a 50MiB segment", 32 << 20, set("128"), segment(50 << 20), defaultPath, []string{"32MiB", "50 MiB", "existing segment " + defaultPath, "Stop any running xcover", "remove it"}},
-		{"32MiB with 50 but a 128MiB segment", 32 << 20, set("50"), segment(128 << 20), defaultPath, nil},
-		{"32MiB unset but a 128MiB segment", 32 << 20, unset, segment(128 << 20), defaultPath, nil},
-		{"16MiB with 128 but a 20MiB segment", 16 << 20, set("128"), segment(20 << 20), defaultPath, []string{"20 MiB", "existing segment"}},
-		// The rule is strict: a segment of exactly the needed size fails.
-		{"16MiB with an exact segment", 16 << 20, unset, segment(exact), defaultPath, []string{"16MiB", strconv.FormatInt(exact, 10) + " bytes", "existing segment"}},
-		{"16MiB with an exact segment plus one byte", 16 << 20, unset, segment(exact + 1), defaultPath, nil},
-		{"32MiB with a renamed 128MiB segment", 32 << 20, env(map[string]string{"BPFTIME_GLOBAL_SHM_NAME": "custom"}), segment(128 << 20), "/dev/shm/custom", nil},
-		{"32MiB with stat error falls back to env", 32 << 20, set("128"), func(string) (os.FileInfo, error) { return nil, os.ErrPermission }, "", nil},
+		{"16MiB with 32 is too small", 16 << 20, set("32"), []string{"16MiB", "32 MiB"}},
+		{"16MiB with 33 fits", 16 << 20, set("33"), nil},
+		{"1MiB with 0 clamps to 1", 1 << 20, set("0"), []string{"1MiB", "1 MiB"}},
+		{"2GiB fits under a large value", 1 << 31, set("99999"), nil},
+		{"32MiB with abc falls back", 32 << 20, set("abc"), []string{"50 MiB"}},
+		{"16MiB with abc falls back", 16 << 20, set("abc"), nil},
+		{"32MiB with empty falls back", 32 << 20, set(""), []string{"50 MiB"}},
+		{"16MiB with empty falls back", 16 << 20, set(""), nil},
+		{"leading space and trailing text still parse", 32 << 20, set(" 128MB"), nil},
+		{"32MiB with overflow falls back", 32 << 20, set("99999999999999999999"), []string{"50 MiB"}},
+		{"the error names a renamed segment", 32 << 20, env(map[string]string{"BPFTIME_GLOBAL_SHM_NAME": "custom"}), []string{"applies when bpftime creates /dev/shm/custom"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var gotPath string
-			stat := func(path string) (os.FileInfo, error) {
-				gotPath = path
-				return tt.stat(path)
-			}
-			err := validateUserspaceRingBufSize(tt.size, tt.env, stat)
-			if tt.wantPath != "" {
-				require.Equal(t, tt.wantPath, gotPath)
-			}
+			err := validateUserspaceRingBufSize(tt.size, tt.env)
 			if tt.wantErr == nil {
 				require.NoError(t, err)
 				return
@@ -364,7 +363,7 @@ func TestBpftimeShmMemoryMiB(t *testing.T) {
 	}
 	unset := func(string) (string, bool) { return "", false }
 
-	// Each row mirrors what std::stoi does with the same text.
+	// Each row is the segment size bpftime created for the same text.
 	tests := []struct {
 		name string
 		env  func(string) (string, bool)
@@ -379,7 +378,10 @@ func TestBpftimeShmMemoryMiB(t *testing.T) {
 		{"exponent stops at e", set("1e3"), 1},
 		{"leading space", set(" 64"), 64},
 		{"trailing text", set("64abc"), 64},
-		{"int overflow falls back", set("99999999999"), 50},
+		{"explicit plus", set("+7"), 7},
+		{"two signs fall back", set("+-42"), 50},
+		{"beyond 32 bits clamps to max", set("99999999999"), 10240},
+		{"beyond 64 bits falls back", set("99999999999999999999"), 50},
 		{"clamps to max", set("20000"), 10240},
 	}
 	for _, tt := range tests {
@@ -387,41 +389,6 @@ func TestBpftimeShmMemoryMiB(t *testing.T) {
 			require.Equal(t, tt.want, bpftimeShmMemoryMiB(tt.env))
 		})
 	}
-}
-
-// TestOptionsPreflight_UserspaceChecksLifecycleLock proves the userspace
-// preflight returns the error of the bpftime lock check, then of the shared
-// segment check on the segment path, and that kernel mode runs neither.
-func TestOptionsPreflight_UserspaceChecksLifecycleLock(t *testing.T) {
-	lockErr := errors.New("lock file not openable")
-	shmErr := errors.New("segment not owned")
-	calls := 0
-	var shmPaths []string
-	origLock, origShm := checkLifecycleLock, checkShm
-	checkLifecycleLock = func() error {
-		calls++
-		return lockErr
-	}
-	checkShm = func(path string) error {
-		shmPaths = append(shmPaths, path)
-		return shmErr
-	}
-	t.Cleanup(func() { checkLifecycleLock, checkShm = origLock, origShm })
-
-	o := newTestOptions(t)
-	o.skipPreflight = true
-	require.NoError(t, o.preflight())
-	require.Zero(t, calls)
-	require.Empty(t, shmPaths)
-
-	o.userspaceBPF = true
-	require.ErrorIs(t, o.preflight(), lockErr)
-	require.Equal(t, 1, calls)
-	require.Empty(t, shmPaths)
-
-	lockErr = nil
-	require.ErrorIs(t, o.preflight(), shmErr)
-	require.Equal(t, []string{bpftimeShmPath(os.LookupEnv)}, shmPaths)
 }
 
 // TestOptionsSetup proves setup replaces a PID file naming another process

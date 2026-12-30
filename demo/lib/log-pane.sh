@@ -44,6 +44,9 @@ function setup_log_pane() {
         log_file="${HOME}/.bpftime/runtime.log"
         # Optional pane: never let a read-only HOME abort the demo.
         mkdir -p "$(dirname "${log_file}")" 2>/dev/null || true
+        # bpftime logs nothing unless told where to. xcover and the traced
+        # program both inherit the variable from the demo script.
+        export BPFTIME_LOG_OUTPUT="${log_file}"
     fi
 
     # Create the file up front so tail -F has something to open; -F keeps

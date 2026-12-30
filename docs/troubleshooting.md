@@ -158,30 +158,100 @@ clamped to 1 to 10240). The requested size does not fit. The limit is an
 upper bound because other maps share the segment.
 
 **Fix.** Lower `--ringbuf-size`, or set `BPFTIME_SHM_MEMORY_MB` to a larger
-value in MiB before running `xcover run`. The variable applies only when
-bpftime creates the segment. bpftime opens an existing
-`/dev/shm/bpftime_maps_shm` (or the name in `BPFTIME_GLOBAL_SHM_NAME`) at its
-current size and ignores the variable, and a normal exit leaves the file in
-place. `xcover run` reads the size of an existing file and names it in the
-error. Stop any running xcover or other bpftime process that uses the
-segment. Then remove the file (`rm /dev/shm/bpftime_maps_shm`, or `bpftimetool
-remove`) before the new value takes effect.
+value in MiB before running `xcover run`. The variable applies when bpftime
+creates the segment `/dev/shm/bpftime_maps_shm` (or the name in
+`BPFTIME_GLOBAL_SHM_NAME`). A normal exit leaves the file in place, and
+bpftime replaces it on the next run when the same bpftime version wrote it
+and no process still uses it, for example a traced process that is still
+running. A file it did not write is not replaced, see
+[the syscall server did not start](#the-syscall-server-did-not-start). A
+segment still in use keeps its size, and a ring buffer that does not fit it fails at load with
+`bpf_map_create: cannot allocate memory: events`; stop the processes that use
+the segment first.
+
+## `cannot open the bpftime shared segment <path>`
+
+Printed by `xcover run --userspace-bpf` (`pkg/cmd/run/run.go`) before the
+daemon starts.
+
+**Cause.** bpftime creates the shared memory file with mode 0600 and leaves
+it in place when xcover stops. The file at `<path>` belongs to another user,
+so the syscall server in xcover could not open it.
+
+**Fix.** Run xcover as the owner of the file, or have the owner or root
+remove it once no bpftime session uses it. See
+[userspace-bpf.md](userspace-bpf.md#running-as-different-users).
 
 ## `refusing the bpftime shared segment <path>`
 
-Printed by `xcover run --userspace-bpf` (`CheckShm` in
-`pkg/bpftime/bpftime.go`) before the bpftime syscall server is loaded.
+Printed by `xcover run --userspace-bpf` (`CheckShm` in `pkg/bpftime/shm.go`)
+before the daemon starts, and again after the bpftime syscall server started.
 
 **Cause.** The file at `<path>` exists and is not a regular file owned by the
-user that runs xcover; the message names its owner. bpftime would map it
-whoever owns it, so its owner would control the programs xcover runs. Root is
-refused too, for example on a file left by an unprivileged
+user that runs xcover with no group or other permission bits; the message
+names what it is, its owner and its mode. The file holds the programs bpftime
+runs, and bpftime maps an existing file whoever owns it, so xcover does not
+use one that another user wrote or can write. Root is refused too when the
+file belongs to another user, for example one left by an unprivileged
 `xcover run --userspace-bpf`.
 
-**Fix.** Remove the file once no bpftime session uses it, or run xcover as
-the user that owns it. When the message says the path is not a regular file,
-set `BPFTIME_GLOBAL_SHM_NAME` to a segment name or unset it. See
+**Fix.** Remove the file once no bpftime session uses it. When the message
+ends with `treat this run as untrusted`, the file appeared after the first
+check and the syscall server in that xcover process mapped it before xcover
+stopped: find out who created it before running again. The second check also
+refuses with `the file is gone` when the file was removed after the syscall
+server started. After a successful start a file exists at the path, because
+bpftime either created it or reused it. bpftime does not remove the file when
+it exits, and a segment stays mapped after its owner removes the file. See
 [userspace-bpf.md](userspace-bpf.md#running-as-different-users).
+
+## `the syscall server did not start`
+
+Printed by `xcover run --userspace-bpf` (`checkSyscallServerStarted` in
+`pkg/bpftime/bpftime.go`) before any BPF program is loaded.
+
+**Cause.** The bpftime syscall server did not install the seccomp listener
+that traps the BPF syscalls of xcover, so xcover stops instead of loading the
+programs into the kernel. There are two causes:
+
+- The server installs the listener only after it opened the shared memory
+  file. It refuses an existing file that is not a segment its own bpftime
+  version wrote, for example one left by an xcover built with another
+  bpftime version, and does not replace it.
+- The kernel or a sandbox seccomp profile refused
+  `prctl(PR_SET_NO_NEW_PRIVS)` or `seccomp()`.
+
+**Fix.** Remove the file the error names once no bpftime session uses it,
+then run `xcover run --userspace-bpf` again. If it fails the same way, allow
+the `prctl` and `seccomp` syscalls in the seccomp profile of the container
+or sandbox.
+
+## `bpftime attaches at most 32 uprobes to a binary whose absolute path is 72 bytes or longer`
+
+Printed by `xcover run --userspace-bpf` (`attachProbe` in
+`pkg/trace/tracer.go`) before any uprobe is attached.
+
+**Cause.** bpftime has room for 32 uprobes on a binary whose absolute path
+is 72 bytes or longer, and more functions matched. xcover then attaches
+through a symlink to the binary in a private directory it creates under the
+temporary directory, and the path of that link is 72 bytes or longer too.
+
+**Fix.** Set `TMPDIR` for `xcover run` to a shorter directory, for example
+`/tmp`. Or narrow the probe set to 32 functions with `--include` or
+`--exclude`.
+
+## `bpf_program__attach_uprobe: no space left on device`
+
+Printed by `xcover run --userspace-bpf` when an attach fails
+(`attachSingleUprobes` in `pkg/probe/probe.go`).
+
+**Cause.** Each uprobe takes two bpftime handler slots out of
+`BPFTIME_MAX_FD_COUNT` (default 6144), which is enough for about 3060
+functions.
+
+**Fix.** Set `BPFTIME_MAX_FD_COUNT` for `xcover run` to more than twice the
+number of traced functions, or narrow the probe set with `--scope`,
+`--include` or `--exclude`.
 
 ## `--pid is not enforced by bpftime; drop --pid or run without --userspace-bpf`
 
@@ -391,14 +461,22 @@ exit code and the report do not change. Kernel mode does not log it.
 
 **Cause.** The bpftime agent attaches inside the traced process, and xcover
 gets no error when it does not (`warnNoHits` in `pkg/trace/tracer.go`). The
-traced process started without `LD_PRELOAD`, started as another user, started
-before `xcover wait` returned or while another bpftime tool was starting or
-stopping, or started after `/dev/shm/bpftime_maps_shm` was removed. The same warning appears when the
-program called none of the traced functions or was not run.
+traced process started without `LD_PRELOAD`, started as a user that cannot
+open the shared memory file, started before `xcover wait` returned, or
+started after `/dev/shm/bpftime_maps_shm` was removed. The same warning
+appears when the program called none of the traced functions or was not run.
+
+It also appears when the absolute path of the binary is 72 bytes or longer,
+more than 32 functions matched, and the traced process cannot see xcover's
+temporary directory, for example in a container with its own `/tmp`. xcover
+then attaches through a symlink in a private directory under `$TMPDIR`
+(default `/tmp`), and the agent resolves that link inside the traced
+process. When it cannot, it attaches no uprobe.
 
 **Fix.** Start the program after `xcover wait` returns, with
-`LD_PRELOAD=$(xcover agent extract)`, as the user that runs xcover, and
-while no other bpftime tool starts or stops on the host. See
+`LD_PRELOAD=$(xcover agent extract)`, as the user that runs xcover or as
+root. For the long-path case, set `TMPDIR` for `xcover run` to a short
+directory that both processes see at the same path. See
 [userspace-bpf.md](userspace-bpf.md#a-session-that-records-no-hit).
 
 ## `xcover-report.json` is missing after the session

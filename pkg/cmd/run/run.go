@@ -5,7 +5,6 @@ import (
 	"math"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -177,7 +176,15 @@ func (o *Options) validate() (trace.Scope, error) {
 		return "", err
 	}
 	if o.userspaceBPF {
-		if err := validateUserspaceRingBufSize(ringBufBytes, os.LookupEnv, os.Stat); err != nil {
+		// In the re-executed process the syscall server already mapped the
+		// segment, so the check is left to EnsureSyscallServer, which
+		// reports a refused file as mapped.
+		if !bpftime.SyscallServerLoaded(os.LookupEnv) {
+			if err := bpftime.CheckShm(os.LookupEnv, os.Geteuid(), false); err != nil {
+				return "", err
+			}
+		}
+		if err := validateUserspaceRingBufSize(ringBufBytes, os.LookupEnv); err != nil {
 			return "", err
 		}
 	}
@@ -230,35 +237,14 @@ func (o *Options) setup() {
 }
 
 // preflight warns on an old-looking kernel and validates privileges before
-// any BPF object is loaded. In userspace mode it also checks that bpftime's
-// lock file can be opened and that an existing shared segment file belongs to
-// the current user.
+// any BPF object is loaded.
 func (o *Options) preflight() error {
-	if err := preflight.Run(
+	return preflight.Run(
 		preflight.WithSkip(o.skipPreflight),
 		preflight.WithUserspaceBPF(o.userspaceBPF),
 		preflight.WithLogger(o.Logger),
-	); err != nil {
-		return err
-	}
-
-	if o.userspaceBPF {
-		if err := checkLifecycleLock(); err != nil {
-			return err
-		}
-
-		return checkShm(bpftimeShmPath(os.LookupEnv))
-	}
-
-	return nil
+	)
 }
-
-// checkLifecycleLock and checkShm are swapped by tests to observe the
-// userspace preflight.
-var (
-	checkLifecycleLock = bpftime.CheckLifecycleLock
-	checkShm           = bpftime.CheckShm
-)
 
 // validatePID checks the --pid flag. libbpf maps 0 to xcover's own PID and
 // treats any negative pid as unfiltered, so a stray negative value would
@@ -350,8 +336,8 @@ func parseRingBufSize(s string) (uint32, error) {
 }
 
 // bpftime allocates userspace maps inside one shared memory segment whose
-// size in MiB comes from BPFTIME_SHM_MEMORY_MB (runtime/src/bpftime_config.cpp
-// parse_numeric_env<int>(name, 1, 10240), default 50 MiB).
+// size in MiB comes from BPFTIME_SHM_MEMORY_MB (runtime/src/config.rs apply:
+// clamped to 1..10240, default 50 MiB).
 const (
 	bpftimeShmMemoryEnv     = "BPFTIME_SHM_MEMORY_MB"
 	bpftimeShmMemoryDefault = 50
@@ -360,11 +346,11 @@ const (
 )
 
 // bpftimeShmMemoryMiB returns the segment size in MiB bpftime derives from the
-// environment, mirroring parse_numeric_env<int>. An unset or unparsable value
-// falls back to the default; a parsed value clamps to the allowed range.
-// std::stoi skips leading whitespace, accepts an optional sign and ignores
-// trailing text after the digits, and throws on overflow, so the same applies
-// here.
+// environment, mirroring decimal in runtime/src/config.rs. An unset or
+// unparsable value falls back to the default; a parsed value clamps to the
+// allowed range. bpftime skips leading whitespace, accepts an optional sign,
+// ignores trailing text after the digits and parses a 64-bit integer, so the
+// same applies here.
 func bpftimeShmMemoryMiB(lookupEnv func(string) (string, bool)) int {
 	raw, ok := lookupEnv(bpftimeShmMemoryEnv)
 	if !ok {
@@ -382,7 +368,7 @@ func bpftimeShmMemoryMiB(lookupEnv func(string) (string, bool)) int {
 	if end == start {
 		return bpftimeShmMemoryDefault
 	}
-	mib, err := strconv.ParseInt(s[:end], 10, 32)
+	mib, err := strconv.ParseInt(s[:end], 10, 64)
 	if err != nil {
 		return bpftimeShmMemoryDefault
 	}
@@ -396,37 +382,25 @@ func bpftimeShmMemoryMiB(lookupEnv func(string) (string, bool)) int {
 	return int(mib)
 }
 
-// bpftime backs the segment with a boost shared_memory_object, a file under
-// /dev/shm named by BPFTIME_GLOBAL_SHM_NAME (handler_manager.hpp
-// get_global_shm_name, default bpftime_maps_shm). The syscall server opens it
-// with open_or_create, so an existing file keeps its size and the
-// BPFTIME_SHM_MEMORY_MB value applies only when the file is created.
-const bpftimeShmDir = "/dev/shm"
-
-// bpftimeShmPath returns the path of the segment file bpftime opens.
+// bpftimeShmPath returns the path of the segment file bpftime opens. bpftime
+// creates the file with mode 0600 and does not remove it on exit.
 func bpftimeShmPath(lookupEnv func(string) (string, bool)) string {
-	return filepath.Join(bpftimeShmDir, bpftime.ShmName(lookupEnv))
-}
-
-// bpftimeShmSegment returns the size in bytes of the segment bpftime will use
-// and whether that size comes from an existing segment file. An existing file
-// wins because bpftime opens it as is; otherwise the environment decides.
-func bpftimeShmSegment(lookupEnv func(string) (string, bool), stat func(string) (os.FileInfo, error)) (uint64, bool) {
-	if fi, err := stat(bpftimeShmPath(lookupEnv)); err == nil && fi.Mode().IsRegular() {
-		return uint64(fi.Size()), true
-	}
-
-	return uint64(bpftimeShmMemoryMiB(lookupEnv)) << 20, false
+	return bpftime.ShmPath(lookupEnv)
 }
 
 // validateUserspaceRingBufSize refuses a ring buffer bpftime cannot place in
-// its shared segment. bpftime's ringbuf_map.cpp allocates
-// getpagesize()*2 + max_entries*2 bytes for the buffer; the segment also holds
-// every other map, so fitting the segment is an upper bound, not a promise.
-// bpftime exits the traced process on that allocation failure without a
-// libbpf error, hence the check happens here, before anything starts.
-func validateUserspaceRingBufSize(size uint32, lookupEnv func(string) (string, bool), stat func(string) (os.FileInfo, error)) error {
-	segment, existing := bpftimeShmSegment(lookupEnv, stat)
+// its shared segment. bpftime allocates 2*(page size + max_entries) bytes for
+// the buffer (runtime/src/map/dispatch.rs); the segment also holds every other
+// map, so fitting the segment is an upper bound, not a promise. Past the
+// limit the load fails with ENOMEM on the events map; this check names the
+// variable to raise, before anything starts.
+//
+// The size comes from the environment: the syscall server creates the
+// segment, and replaces one that no live process uses
+// (runtime/src/handler/table.rs open_server_shm). A segment still in use by
+// a process of an earlier session keeps its size, which this check cannot see.
+func validateUserspaceRingBufSize(size uint32, lookupEnv func(string) (string, bool)) error {
+	segment := uint64(bpftimeShmMemoryMiB(lookupEnv)) << 20
 	need := 2*uint64(size) + 2*uint64(os.Getpagesize())
 	if need < segment {
 		return nil
@@ -435,17 +409,8 @@ func validateUserspaceRingBufSize(size uint32, lookupEnv func(string) (string, b
 	if size%(1<<20) == 0 {
 		requested = fmt.Sprintf("%d bytes (%dMiB)", size, size>>20)
 	}
-	segmentMiB := fmt.Sprintf("%d MiB", segment>>20)
-	if segment%(1<<20) != 0 {
-		segmentMiB = fmt.Sprintf("%d bytes", segment)
-	}
-	path := bpftimeShmPath(lookupEnv)
-	fix := fmt.Sprintf("Set %s to a larger value in MiB to raise it; the value applies only when %s is created", bpftimeShmMemoryEnv, path)
-	if existing {
-		fix = fmt.Sprintf("The size comes from the existing segment %s, which bpftime reuses as is. Stop any running xcover or other bpftime process that uses the segment, remove it, and set %s to a larger value in MiB to raise it", path, bpftimeShmMemoryEnv)
-	}
 
-	return errors.Errorf("--ringbuf-size %s does not fit the bpftime shared segment of %s. bpftime needs about twice the ring buffer size plus two pages, and other maps share the segment, so the limit is an upper bound. %s", requested, segmentMiB, fix)
+	return errors.Errorf("--ringbuf-size %s does not fit the bpftime shared segment of %d MiB. bpftime needs about twice the ring buffer size plus two pages, and other maps share the segment, so the limit is an upper bound. Set %s to a larger value in MiB to raise it; the value applies when bpftime creates %s, which it does unless a running process still uses the segment", requested, segment>>20, bpftimeShmMemoryEnv, bpftimeShmPath(lookupEnv))
 }
 
 // buildTracer constructs the tracee to trace and the tracer that drives it,

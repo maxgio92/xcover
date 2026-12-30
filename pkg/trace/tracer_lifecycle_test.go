@@ -33,6 +33,8 @@ type fakeProbe struct {
 	pollErr error
 	// pollGate, when set, blocks PollEventBuf until it is closed.
 	pollGate chan struct{}
+	// onAttach, when set, runs inside Attach with the executable path.
+	onAttach func(exePath string)
 	onDetach func()
 	onDrain  func()
 	// drainErr is what DrainEventBuf returns.
@@ -53,8 +55,11 @@ type fakeProbe struct {
 
 func (p *fakeProbe) Init(context.Context) error { return p.initErr }
 
-func (p *fakeProbe) Attach(context.Context, string, []uint64, []uint64) error {
+func (p *fakeProbe) Attach(_ context.Context, exePath string, _, _ []uint64) error {
 	p.attachCalls++
+	if p.onAttach != nil {
+		p.onAttach(exePath)
+	}
 	return p.attachErr
 }
 
@@ -163,6 +168,54 @@ func TestRun_AttachFailure(t *testing.T) {
 
 	_, err = os.Stat(sockPath)
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// TestRun_RemovesExeLink asserts that the short link a userspace run makes to
+// a long binary path exists while the probes attach and is gone, with its
+// directory, once Run returns, after a clean shutdown and after a failed
+// attach alike.
+func TestRun_RemovesExeLink(t *testing.T) {
+	attachErr := errors.New("perf_event_open rejected")
+	for name, attachErr := range map[string]error{
+		"after shutdown":       nil,
+		"after attach failure": attachErr,
+	} {
+		t.Run(name, func(t *testing.T) {
+			// t.TempDir follows TMPDIR on its first call, so the fixture
+			// comes first.
+			exe := longExePath(t)
+			tmpDir := exeLinkTempDir(t)
+
+			var link string
+			p := &fakeProbe{events: make(chan []byte, 1), attachErr: attachErr}
+			p.onAttach = func(exePath string) {
+				link = exePath
+				require.FileExists(t, exePath)
+			}
+			tracer, _ := newLifecycleTracer(t, p)
+			tracer.userspaceBPF = true
+			tracer.tracee.exePath = exe
+
+			ctx, cancel := context.WithCancel(t.Context())
+			require.NoError(t, tracer.Init(ctx))
+			setProbeCount(tracer.tracee, bpftimeLongPathSlots+1)
+			// Cancel before Run starts so it goes straight to the shutdown path.
+			cancel()
+
+			err := tracer.Run(ctx)
+			if attachErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, attachErr)
+			}
+			require.Equal(t, 1, p.attachCalls)
+			require.NotEqual(t, exe, link)
+			require.Equal(t, tmpDir, filepath.Dir(filepath.Dir(link)))
+			entries, err := os.ReadDir(tmpDir)
+			require.NoError(t, err)
+			require.Empty(t, entries)
+		})
+	}
 }
 
 // TestRun_DrainsBufferedEventsOnCancel asserts that on cancellation the

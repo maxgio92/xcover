@@ -3,12 +3,10 @@
 package bpftime
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
-	"syscall"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -126,104 +124,50 @@ func TestCheckDynamicallyLinked(t *testing.T) {
 	})
 }
 
-func TestLockFilePath(t *testing.T) {
-	tests := map[string]string{
-		"bpftime_maps_shm":       "/tmp/bpftime-shm-bpftime_maps_shm.lock",
-		"a/b c-1.x":              "/tmp/bpftime-shm-a_b_c-1.x.lock",
-		"":                       "/tmp/bpftime-shm-default.lock",
-		strings.Repeat("a", 256): "/tmp/bpftime-shm-default.lock",
-	}
-	for name, want := range tests {
-		require.Equal(t, want, lockFilePath(name))
-	}
-}
+func TestCheckSyscallServerStarted(t *testing.T) {
+	const shmPath = "/dev/shm/bpftime_maps_shm"
 
-func TestCheckLockFile(t *testing.T) {
-	t.Run("an absent file passes and is not created", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "absent.lock")
+	// /proc/<pid>/fd holds one symlink per fd; the kernel names the target
+	// of a seccomp listener "anon_inode:seccomp notify" (kernel/seccomp.c
+	// init_listener).
+	fdDir := func(t *testing.T, targets ...string) string {
+		dir := t.TempDir()
+		for i, target := range targets {
+			require.NoError(t, os.Symlink(target, filepath.Join(dir, strconv.Itoa(i))))
+		}
+		return dir
+	}
 
-		require.NoError(t, checkLockFile(path, os.Geteuid(), openLockFile))
-		require.NoFileExists(t, path)
+	t.Run("a listener fd passes", func(t *testing.T) {
+		dir := fdDir(t, "/dev/null", "anon_inode:seccomp notify", "socket:[1]")
+		require.NoError(t, checkSyscallServerStarted(dir, shmPath))
 	})
 
-	t.Run("an openable file passes", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "present.lock")
-		require.NoError(t, os.WriteFile(path, nil, 0o666))
-
-		require.NoError(t, checkLockFile(path, os.Geteuid(), openLockFile))
-	})
-
-	// EACCES from fs.protected_regular needs root and a file owned by
-	// another user, so the open and the caller's uid are injected.
-	otherUID := os.Geteuid() + 1
-	for _, tc := range []struct {
-		name     string
-		euid     int
-		openErr  syscall.Errno
-		wantHint bool
-	}{
-		{"EACCES on another user's file names the owner", otherUID, syscall.EACCES, true},
-		{"EPERM on another user's file names the owner", otherUID, syscall.EPERM, true},
-		{"EACCES on the caller's own file gives no hint", os.Geteuid(), syscall.EACCES, false},
-		{"another error on another user's file gives no hint", otherUID, syscall.EMFILE, false},
+	for name, targets := range map[string][]string{
+		"no fd is refused":              nil,
+		"no listener fd is refused":     {"/dev/null", "anon_inode:[eventpoll]"},
+		"a file named alike is refused": {"/tmp/anon_inode:seccomp notify"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "denied.lock")
-			require.NoError(t, os.WriteFile(path, nil, 0o666))
-
-			err := checkLockFile(path, tc.euid, func(string) error { return tc.openErr })
-
-			want := fmt.Sprintf("cannot open bpftime lock file %s: %s", path, tc.openErr)
-			if tc.wantHint {
-				want += fmt.Sprintf(": it is owned by uid %d; remove it or run xcover as that user", os.Geteuid())
-			}
-			require.ErrorIs(t, err, tc.openErr)
-			require.EqualError(t, err, want)
-		})
-	}
-}
-
-func TestCheckShmOwner(t *testing.T) {
-	euid := os.Geteuid()
-	dir := t.TempDir()
-
-	// chmod after the create, so the umask does not narrow the mode.
-	file := func(name string, mode os.FileMode) string {
-		path := filepath.Join(dir, name)
-		require.NoError(t, os.WriteFile(path, nil, 0o600))
-		require.NoError(t, os.Chmod(path, mode))
-		return path
-	}
-	link := filepath.Join(dir, "link")
-	require.NoError(t, os.Symlink(file("target", 0o600), link))
-	fifo := filepath.Join(dir, "fifo")
-	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
-
-	for _, tc := range []struct {
-		name    string
-		path    string
-		euid    int
-		wantErr string
-	}{
-		{"an absent file passes", filepath.Join(dir, "absent"), euid, ""},
-		{"an own file with mode 0600 passes", file("private", 0o600), euid, ""},
-		// The mode bpftime creates the segment with.
-		{"an own file with mode 0644 passes", file("shared", 0o644), euid, ""},
-		{"an own file with no permission bits passes", file("closed", 0), euid, ""},
-		{"a file of another uid is refused", file("other", 0o644), euid + 1, "it is owned by uid %d; remove it or run xcover as that user"},
-		{"a symlink to an own file is refused", link, euid, "it is not a regular file and is owned by uid %d; BPFTIME_GLOBAL_SHM_NAME must name a segment file"},
-		{"a FIFO is refused", fifo, euid, "it is not a regular file and is owned by uid %d; BPFTIME_GLOBAL_SHM_NAME must name a segment file"},
-		{"a directory is refused", dir, euid, "it is not a regular file and is owned by uid %d; BPFTIME_GLOBAL_SHM_NAME must name a segment file"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := checkShmOwner(tc.path, tc.euid)
-			if tc.wantErr == "" {
-				require.NoError(t, err)
-				return
-			}
-			require.EqualError(t, err, fmt.Sprintf("refusing the bpftime shared segment %s: "+tc.wantErr, tc.path, euid))
+		t.Run(name, func(t *testing.T) {
+			err := checkSyscallServerStarted(fdDir(t, targets...), shmPath)
+			require.ErrorContains(t, err, "the syscall server did not start")
+			require.ErrorContains(t, err, "remove "+shmPath)
+			require.ErrorContains(t, err, "prctl(PR_SET_NO_NEW_PRIVS) or seccomp()")
 		})
 	}
 
-	require.NoFileExists(t, filepath.Join(dir, "absent"))
+	t.Run("an unreadable fd directory is refused", func(t *testing.T) {
+		err := checkSyscallServerStarted(filepath.Join(t.TempDir(), "absent"), shmPath)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	// This test process has no syscall server.
+	t.Run("this process is refused", func(t *testing.T) {
+		require.Error(t, checkSyscallServerStarted(selfFdDir, shmPath))
+	})
+}
+
+func TestShmPath(t *testing.T) {
+	require.Equal(t, "/dev/shm/bpftime_maps_shm", ShmPath(func(string) (string, bool) { return "", false }))
+	require.Equal(t, "/dev/shm/custom", ShmPath(func(string) (string, bool) { return "custom", true }))
 }

@@ -93,10 +93,10 @@ bench-kernel:
 
 ## bench-userspace: build the C targets and run userspace BPF benchmarks (no sudo).
 ## Requires bpftime libs: make -C $(ROOTDIR) bpftime-libs
-## BPFTIME_MAX_FD_COUNT sizes bpftime's fake-fd pool. Each uprobe consumes
-## about 3 slots (perf event, link, spare), so the miss scenario with
-## N=10000 needs more than 30000; 65536 leaves headroom. Undersizing fails
-## attaches and the ring buffer epoll with ENOSPC.
+## BPFTIME_MAX_FD_COUNT sizes bpftime's handler slot pool. Each uprobe
+## consumes 2 slots (perf event, link), so the miss scenario with N=10000
+## needs more than 20000; 65536 leaves headroom. Undersizing fails the
+## attach with ENOSPC.
 bench-userspace:
 	@if [ ! -f "$(BPFTIME_AGENT)" ] || [ ! -s "$(BPFTIME_AGENT)" ]; then \
 		echo "ERROR: bpftime agent library not found: $(BPFTIME_AGENT)"; \

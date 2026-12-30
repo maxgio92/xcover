@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -289,6 +290,201 @@ type pathProbe struct {
 func (f *pathProbe) Attach(_ context.Context, exePath string, _, _ []uint64) error {
 	f.paths = append(f.paths, exePath)
 	return nil
+}
+
+// longExePath creates an empty file whose absolute path is
+// bpftimeInlinePathLen bytes or longer and returns that path.
+func longExePath(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), strings.Repeat("a", bpftimeInlinePathLen))
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	exe := filepath.Join(dir, "demo-app")
+	require.NoError(t, os.WriteFile(exe, nil, 0o755))
+	return exe
+}
+
+// exeLinkTempDir points the temporary directory at a new short directory, so
+// a test can tell what the tracer left in it, and returns it.
+func exeLinkTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "xc")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	t.Setenv("TMPDIR", dir)
+	return dir
+}
+
+// setProbeCount gives tracee n functions to trace.
+func setProbeCount(tracee *UserTracee, n int) {
+	tracee.funcs = make(map[cookie]funcInfo, n)
+	for i := range n {
+		tracee.funcs[cookie(i+1)] = funcInfo{name: "f", offset: uint64(i + 1)}
+	}
+}
+
+// TestAttachProbe_UserspaceLongPath proves the probe gets the executable
+// path itself unless a userspace run has more uprobes than bpftime has cells
+// for a long binary path: a shorter path, a probe count within the cells and
+// kernel mode create no link.
+func TestAttachProbe_UserspaceLongPath(t *testing.T) {
+	const prefix = "/bin/"
+	longPath := prefix + strings.Repeat("a", bpftimeInlinePathLen-len(prefix))
+	shortPath := longPath[:bpftimeInlinePathLen-1]
+
+	for _, tc := range []struct {
+		name      string
+		exePath   string
+		funcs     int
+		userspace bool
+	}{
+		{"long path at the cell count", longPath, bpftimeLongPathSlots, true},
+		{"path one byte shorter", shortPath, bpftimeLongPathSlots + 1, true},
+		{"kernel mode", longPath, bpftimeLongPathSlots + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := exeLinkTempDir(t)
+			tracee := NewUserTracee(WithTraceeExePath(tc.exePath), WithTraceeLogger(zerolog.Nop()))
+			setProbeCount(tracee, tc.funcs)
+			probe := &pathProbe{}
+			tracer := NewUserTracer(WithTracerLogger(zerolog.Nop()), WithTracerTracee(tracee), WithTracerUserspaceBPF(tc.userspace))
+			tracer.probe = probe
+
+			require.NoError(t, tracer.attachProbe(t.Context()))
+			require.Equal(t, []string{tc.exePath}, probe.paths)
+			require.Empty(t, tracer.exeLinkDir)
+			entries, err := os.ReadDir(tmpDir)
+			require.NoError(t, err)
+			require.Empty(t, entries)
+		})
+	}
+}
+
+// TestAttachProbe_UserspaceLongPathLink proves a userspace run with more
+// uprobes than bpftime has cells for a long binary path attaches through a
+// link shorter than the limit that names the same file, in a directory only
+// the user can enter, and that the tracee keeps the path as given.
+func TestAttachProbe_UserspaceLongPathLink(t *testing.T) {
+	// t.TempDir follows TMPDIR on its first call, so the fixture comes first.
+	exe := longExePath(t)
+	tmpDir := exeLinkTempDir(t)
+	tracee := NewUserTracee(WithTraceeExePath(exe), WithTraceeLogger(zerolog.Nop()))
+	setProbeCount(tracee, bpftimeLongPathSlots+1)
+	probe := &pathProbe{}
+	tracer := NewUserTracer(WithTracerLogger(zerolog.Nop()), WithTracerTracee(tracee), WithTracerUserspaceBPF(true))
+	tracer.probe = probe
+
+	require.NoError(t, tracer.attachProbe(t.Context()))
+	t.Cleanup(tracer.removeExeLink)
+
+	require.Len(t, probe.paths, 1)
+	link := probe.paths[0]
+	require.Less(t, len(link), bpftimeInlinePathLen)
+	require.Equal(t, tmpDir, filepath.Dir(filepath.Dir(link)))
+	require.Equal(t, exe, tracee.exePath)
+
+	linkInfo, err := os.Stat(link)
+	require.NoError(t, err)
+	exeInfo, err := os.Stat(exe)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(exeInfo, linkInfo), "%s must name %s", link, exe)
+
+	target, err := os.Readlink(link)
+	require.NoError(t, err)
+	resolved, err := filepath.EvalSymlinks(exe)
+	require.NoError(t, err)
+	require.Equal(t, resolved, target)
+
+	dirInfo, err := os.Stat(filepath.Dir(link))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+
+	tracer.removeExeLink()
+	entries, err := os.ReadDir(tmpDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+// TestAttachProbe_UserspaceLongPathNoShortLink proves that a temporary
+// directory too long for a link under the limit fails the attach with an
+// error naming the limit, before any attach, and leaves nothing behind.
+func TestAttachProbe_UserspaceLongPathNoShortLink(t *testing.T) {
+	tmpDir := filepath.Join(t.TempDir(), strings.Repeat("t", bpftimeInlinePathLen))
+	require.NoError(t, os.Mkdir(tmpDir, 0o755))
+	t.Setenv("TMPDIR", tmpDir)
+
+	tracee := NewUserTracee(WithTraceeExePath(longExePath(t)), WithTraceeLogger(zerolog.Nop()))
+	setProbeCount(tracee, bpftimeLongPathSlots+1)
+	probe := &pathProbe{}
+	tracer := NewUserTracer(WithTracerLogger(zerolog.Nop()), WithTracerTracee(tracee), WithTracerUserspaceBPF(true))
+	tracer.probe = probe
+
+	err := tracer.attachProbe(t.Context())
+	require.ErrorContains(t, err, "at most 32 uprobes")
+	require.ErrorContains(t, err, "72 bytes or longer")
+	require.ErrorContains(t, err, "TMPDIR")
+	require.Empty(t, probe.paths)
+	entries, err := os.ReadDir(tmpDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+// TestAttachProbe_UserspaceLongPathRelativeTempDir proves a relative TMPDIR
+// yields an absolute link, since the bpftime agent resolves the path from the
+// working directory of the tracee, and that the length limit applies to the
+// absolute link.
+func TestAttachProbe_UserspaceLongPathRelativeTempDir(t *testing.T) {
+	// t.TempDir follows TMPDIR on its first call, so the fixture comes first.
+	exe := longExePath(t)
+
+	for _, tc := range []struct {
+		name    string
+		wdLen   int
+		wantErr bool
+	}{
+		{"short working directory", 0, false},
+		{"working directory at the limit", bpftimeInlinePathLen, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := os.MkdirTemp("/tmp", "xc")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, os.RemoveAll(root)) })
+			wd := root
+			if tc.wdLen > 0 {
+				wd = filepath.Join(wd, strings.Repeat("w", tc.wdLen))
+			}
+			require.NoError(t, os.MkdirAll(filepath.Join(wd, "t"), 0o755))
+			t.Chdir(wd)
+			t.Setenv("TMPDIR", "t")
+
+			tracee := NewUserTracee(WithTraceeExePath(exe), WithTraceeLogger(zerolog.Nop()))
+			setProbeCount(tracee, bpftimeLongPathSlots+1)
+			probe := &pathProbe{}
+			tracer := NewUserTracer(WithTracerLogger(zerolog.Nop()), WithTracerTracee(tracee), WithTracerUserspaceBPF(true))
+			tracer.probe = probe
+
+			err = tracer.attachProbe(t.Context())
+			t.Cleanup(tracer.removeExeLink)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "72 bytes or longer")
+				require.Empty(t, probe.paths)
+				entries, err := os.ReadDir("t")
+				require.NoError(t, err)
+				require.Empty(t, entries)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, probe.paths, 1)
+			link := probe.paths[0]
+			require.True(t, filepath.IsAbs(link), "%s must be absolute", link)
+			require.Less(t, len(link), bpftimeInlinePathLen)
+
+			linkInfo, err := os.Stat(link)
+			require.NoError(t, err)
+			exeInfo, err := os.Stat(exe)
+			require.NoError(t, err)
+			require.True(t, os.SameFile(exeInfo, linkInfo), "%s must name %s", link, exe)
+		})
+	}
 }
 
 // TestAttachProbe_AbsoluteExePath asserts that the probe gets an absolute

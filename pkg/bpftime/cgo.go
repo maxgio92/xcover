@@ -9,13 +9,13 @@ import "C"
 //
 // It also links runtime/cgo, which a cgo-free dynamic build (-buildmode=pie)
 // lacks and which lets the Go signal handler run on a thread the Go runtime
-// did not create. The syscall server's threads receive SIGINT and SIGTERM
-// like any other thread, and its epoll_wait emulation also takes a pending
-// one with sigtimedwait and calls the installed handler itself
-// (bpftime_epoll_wait in bpftime's runtime/src/bpftime_shm.cpp), which no
-// signal mask set before the re-exec prevents. Without runtime/cgo the
-// handler exits there with "fatal: bad g in signal handler" and xcover
-// writes no report.
+// did not create. The syscall server starts such threads to answer seccomp
+// notifications (spawn in bpftime's syscall-server/src/seccomp_notifier.rs),
+// and its epoll_wait emulation, which runs on them, unblocks SIGINT and
+// SIGTERM while it waits (wait_events in syscall-server/src/standalone.rs).
+// Without runtime/cgo a signal the kernel delivers to one of them makes the
+// Go runtime exit with "fatal: bad g in signal handler" and xcover writes no
+// report.
 
 // cgoLinked reports that this build links runtime/cgo. EnsureSyscallServer
 // refuses to start userspace mode in a build where it is false.

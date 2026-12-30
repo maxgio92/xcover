@@ -31,6 +31,19 @@ const (
 	// batch stays well below that cap while keeping the per-syscall arrays
 	// bounded.
 	bpfUprobeMultiAttachMaxOffsets = 1 << 16
+
+	// bpftime keeps the path of a uprobe's binary in the handler slot when
+	// it is shorter than bpftimeInlinePathLen bytes (name in its
+	// runtime/src/handler/table.rs) and otherwise in one of
+	// bpftimeLongPathSlots cells per shared segment (names in
+	// runtime/src/shm/segment.rs). The attach that finds no free cell fails
+	// with ENOSPC.
+	bpftimeInlinePathLen = 72
+	bpftimeLongPathSlots = 32
+
+	// exeLinkName is the name of the symlink to the traced binary inside the
+	// private directory shortExeLink creates.
+	exeLinkName = "exe"
 )
 
 var (
@@ -91,6 +104,9 @@ type UserTracer struct {
 	pidFilterErr error
 	// HealthCheck server.
 	hcServer *healthcheck.HealthCheckServer
+	// exeLinkDir is the private directory shortExeLink created, empty when
+	// the probes attach to the executable path itself.
+	exeLinkDir string
 
 	*UserTracerOptions
 }
@@ -191,6 +207,10 @@ func (t *UserTracer) Run(ctx context.Context) error {
 			t.logger.Warn().Err(err).Msg("failed to stop listener")
 		}
 	}()
+
+	// Registered before CloseBPFMod so the link outlives the uprobes that
+	// name it.
+	defer t.removeExeLink()
 
 	// Defers run LIFO: CloseBPFMod must be registered before CloseEventBuf so
 	// it runs second, after the ring buffer reader is closed. DrainEventBuf,
@@ -364,7 +384,7 @@ func (t *UserTracer) warnNoHits() {
 		return
 	}
 	t.logger.Warn().
-		Msg("no function was hit: in userspace mode a process is traced when it starts with the bpftime agent preloaded (LD_PRELOAD=$(xcover agent extract)) while xcover is running, as the same user, and while no other bpftime session starts or stops; the traced process may have run untraced, see docs/userspace-bpf.md")
+		Msg("no function was hit: in userspace mode a process is traced when it starts with the bpftime agent preloaded (LD_PRELOAD=$(xcover agent extract)) while xcover is running, as the same user that runs xcover; the traced process may have run untraced, see docs/userspace-bpf.md")
 }
 
 // kernelRelease returns the running kernel release from uname, or "unknown"
@@ -383,7 +403,9 @@ func kernelRelease() string {
 //
 // The probe receives the executable as an absolute path: the loader searches
 // PATH for a name without a slash on the single uprobe path, so a bare name
-// would not mean the file in the current directory.
+// would not mean the file in the current directory. In userspace mode a path
+// too long for the probe count is replaced by a short symlink to the same
+// file, see shortExeLink; the tracee keeps the path as given for the report.
 func (t *UserTracer) attachProbe(ctx context.Context) error {
 	batchSize := bpfUprobeMultiAttachMaxOffsets
 
@@ -394,6 +416,12 @@ func (t *UserTracer) attachProbe(ctx context.Context) error {
 
 	offsets, cookies := t.tracee.GetFuncProbes()
 
+	if t.userspaceBPF && len(exePath) >= bpftimeInlinePathLen && len(offsets) > bpftimeLongPathSlots {
+		if exePath, err = t.shortExeLink(exePath); err != nil {
+			return err
+		}
+	}
+
 	for i := 0; i < len(offsets); i += batchSize {
 		end := min(i+batchSize, len(offsets))
 
@@ -403,6 +431,62 @@ func (t *UserTracer) attachProbe(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// shortExeLink creates a symlink to exePath in a new private directory under
+// the temporary directory and returns the link, for a binary whose path
+// bpftime cannot hold once per uprobe. The bpftime agent stats the link inside
+// the tracee and matches a module by device and inode (matcher in
+// attach/common/src/lib.rs, id and stat_id in attach/common/src/raw.rs), so
+// the uprobes fire in a process started through any path to the file, as long
+// as that process can resolve the link. A tracee that cannot see the
+// directory, for example one with a private /tmp, attaches no uprobe and
+// xcover gets no error. removeExeLink removes the directory.
+func (t *UserTracer) shortExeLink(exePath string) (string, error) {
+	target, err := filepath.EvalSymlinks(exePath)
+	if err != nil {
+		return "", errors.Wrapf(err, "error resolving the symbolic links of %s", exePath)
+	}
+
+	// The bpftime agent resolves the link from the working directory of the
+	// tracee, so a relative TMPDIR must not reach it.
+	tmpDir, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return "", errors.Wrap(err, "error resolving the absolute path of the temporary directory")
+	}
+
+	// MkdirTemp creates the directory with mode 0700 and a random name, so
+	// no other user can plant the link.
+	dir, err := os.MkdirTemp(tmpDir, settings.CmdName+"-")
+	if err != nil {
+		return "", errors.Wrap(err, "error creating the directory of the short link to the executable")
+	}
+	t.exeLinkDir = dir
+
+	link := filepath.Join(dir, exeLinkName)
+	if len(link) >= bpftimeInlinePathLen {
+		t.removeExeLink()
+		return "", errors.Errorf("bpftime attaches at most %d uprobes to a binary whose absolute path is %d bytes or longer, and the short link %s that xcover makes to %s is %d bytes. Set TMPDIR to a shorter directory, or narrow the probe set to %d functions with --include or --exclude", bpftimeLongPathSlots, bpftimeInlinePathLen, link, exePath, len(link), bpftimeLongPathSlots)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.removeExeLink()
+		return "", errors.Wrap(err, "error creating the short link to the executable")
+	}
+	t.logger.Debug().Str("link", link).Str("target", target).Msg("attaching through a short link to the executable")
+
+	return link, nil
+}
+
+// removeExeLink removes the directory shortExeLink created, if any.
+func (t *UserTracer) removeExeLink() {
+	if t.exeLinkDir == "" {
+		return
+	}
+	if err := os.RemoveAll(t.exeLinkDir); err != nil {
+		t.logger.Warn().Err(err).Str("path", t.exeLinkDir).Msg("failed to remove the short link to the executable")
+		return
+	}
+	t.exeLinkDir = ""
 }
 
 // processEvents handles events until stop is closed, then handles what the

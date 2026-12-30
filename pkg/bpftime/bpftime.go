@@ -34,8 +34,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -47,10 +47,6 @@ var syscallServerLib []byte
 var agentLib []byte
 
 const (
-	// envSentinel is set in the environment after a successful re-exec so
-	// that the second invocation does not re-exec again indefinitely.
-	envSentinel = "XCOVER_BPFTIME_LOADED"
-
 	// envGoSeccomp makes the bpftime syscall server trap raw syscalls
 	// through seccomp user notification. The Go BPF loader never calls
 	// libc, so symbol interposition alone does not see its syscalls.
@@ -60,151 +56,33 @@ const (
 
 	selfExe = "/proc/self/exe"
 
+	selfFdDir = "/proc/self/fd"
+
+	// seccompListenerLink is what a seccomp user notification listener fd
+	// links to under /proc/<pid>/fd.
+	seccompListenerLink = "anon_inode:seccomp notify"
+
 	syscallServerMemfdName = "bpftime-syscall-server"
 	agentMemfdName         = "bpftime-agent"
 	agentTempPattern       = "bpftime-agent-*.so"
-
-	// bpftime reads the shared memory name (shm.go) into a 256-byte buffer.
-	maxShmNameLen = 255
 )
 
 // errNoCgo refuses a build that checkDynamicallyLinked accepts when it is a
-// PIE: without runtime/cgo xcover dies in the signal handler on some stops
-// and writes no report (cgo.go).
+// PIE: without runtime/cgo a signal delivered to a syscall server thread
+// kills xcover before it writes the report (cgo.go).
 var errNoCgo = errors.New("bpftime: xcover was built without cgo, which userspace BPF mode requires; rebuild with \"make xcover-userspace\"")
-
-// CheckLifecycleLock returns an error when bpftime's lifecycle lock file
-// exists and the current user cannot open it. bpftime fails open in that
-// case: the agent in the traced process attaches nothing and the session
-// records no hit. With fs.protected_regular set the kernel refuses the open,
-// even for root, when the file in sticky /tmp belongs to another user.
-//
-// It is a no-op in the re-executed process, where the syscall server's
-// seccomp filter is installed: the check is only meaningful, and only
-// needed, before EnsureSyscallServer re-executes.
-func CheckLifecycleLock() error {
-	if os.Getenv(envSentinel) == "1" {
-		return nil
-	}
-
-	return checkLockFile(lockFilePath(ShmName(os.LookupEnv)), os.Geteuid(), openLockFile)
-}
-
-// lockFilePath mirrors shm_lifecycle_lock in bpftime's
-// runtime/src/bpftime_shm_internal.cpp.
-func lockFilePath(shmName string) string {
-	if len(shmName) > maxShmNameLen {
-		shmName = ""
-	}
-
-	sanitized := []byte(shmName)
-	for i, c := range sanitized {
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
-			c == '_', c == '-', c == '.':
-		default:
-			sanitized[i] = '_'
-		}
-	}
-	if len(sanitized) == 0 {
-		sanitized = []byte("default")
-	}
-
-	return "/tmp/bpftime-shm-" + string(sanitized) + ".lock"
-}
-
-// openLockFile opens path with the flags bpftime uses. O_CREAT is what makes
-// the kernel apply fs.protected_regular.
-func openLockFile(path string) error {
-	fd, err := unix.Open(path, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC, 0666)
-	if err != nil {
-		return err
-	}
-
-	return unix.Close(fd)
-}
-
-// checkLockFile opens path only when it exists, so that bpftime stays the one
-// that creates it. A permission error on a file that does not belong to euid
-// is the fs.protected_regular refusal, so only that one names the owner.
-func checkLockFile(path string, euid int, open func(string) error) error {
-	fi, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("cannot stat bpftime lock file: %w", err)
-	}
-
-	if err := open(path); err != nil {
-		err = fmt.Errorf("cannot open bpftime lock file %s: %w", path, err)
-		// os.ErrPermission matches EACCES and EPERM.
-		st, ok := fi.Sys().(*syscall.Stat_t)
-		if ok && int(st.Uid) != euid && errors.Is(err, os.ErrPermission) {
-			return fmt.Errorf("%w: it is owned by uid %d; remove it or run xcover as that user", err, st.Uid)
-		}
-
-		return err
-	}
-
-	return nil
-}
-
-// CheckShm returns an error when the segment file at path exists and is not a
-// regular file owned by the current user. The segment holds the programs
-// bpftime runs, and bpftime maps an existing file whoever owns it, so its
-// owner would control what this xcover runs.
-//
-// Like CheckLifecycleLock it is a no-op in the re-executed process, where the
-// syscall server has already opened the file.
-func CheckShm(path string) error {
-	if os.Getenv(envSentinel) == "1" {
-		return nil
-	}
-
-	return checkShmOwner(path, os.Geteuid())
-}
-
-// checkShmOwner passes an absent file: bpftime creates it. O_PATH with
-// O_NOFOLLOW opens a symlink itself, needs no permission on the file and does
-// not block on a FIFO, so fstat describes what is at path. The check covers
-// only a file present before bpftime is injected: a file another user creates
-// between this check and bpftime's own open is not detected.
-func checkShmOwner(path string, euid int) error {
-	fd, err := unix.Open(path, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if errors.Is(err, unix.ENOENT) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("cannot open the bpftime shared segment %s: %w", path, err)
-	}
-
-	var st unix.Stat_t
-	err = unix.Fstat(fd, &st)
-	_ = unix.Close(fd)
-	if err != nil {
-		return fmt.Errorf("cannot stat the bpftime shared segment %s: %w", path, err)
-	}
-
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return fmt.Errorf("refusing the bpftime shared segment %s: it is not a regular file and is owned by uid %d; BPFTIME_GLOBAL_SHM_NAME must name a segment file", path, st.Uid)
-	}
-	if int(st.Uid) != euid {
-		return fmt.Errorf("refusing the bpftime shared segment %s: it is owned by uid %d; remove it or run xcover as that user", path, st.Uid)
-	}
-
-	return nil
-}
 
 // EnsureSyscallServer injects the bpftime syscall-server library into the
 // current process if it has not been loaded yet. Injection is achieved by
 // writing the embedded library into an anonymous memfd and re-executing the
 // current process with LD_PRELOAD set to /proc/self/fd/<n>.
 //
-// The function is a no-op when the XCOVER_BPFTIME_LOADED sentinel is already
-// set in the environment (i.e. we are in the re-exec'd process). It fails
-// without re-executing when the running binary was built without cgo or is
-// statically linked.
+// When the XCOVER_BPFTIME_LOADED sentinel is already set in the environment
+// (i.e. we are in the re-exec'd process) it does not re-execute, and fails
+// unless the syscall server is trapping syscalls and the shared segment file
+// passes CheckShm. It fails without
+// re-executing when the running binary was built without cgo or is statically
+// linked.
 //
 // Must be called before any BPF operations are performed.
 func EnsureSyscallServer() error {
@@ -212,8 +90,14 @@ func EnsureSyscallServer() error {
 		return errNoCgo
 	}
 
-	if os.Getenv(envSentinel) == "1" {
-		return nil
+	if SyscallServerLoaded(os.LookupEnv) {
+		if err := checkSyscallServerStarted(selfFdDir, ShmPath(os.LookupEnv)); err != nil {
+			return err
+		}
+
+		// The file the syscall server mapped may have been created after
+		// the check that ran before the re-exec.
+		return CheckShm(os.LookupEnv, os.Geteuid(), true)
 	}
 
 	if err := checkDynamicallyLinked(selfExe); err != nil {
@@ -273,6 +157,30 @@ func reexecEnv(env []string, preload string) []string {
 		envSentinel+"=1",
 		envGoSeccomp+"=1",
 	)
+}
+
+// checkSyscallServerStarted fails when no fd under fdDir is a seccomp
+// listener. The syscall server installs its filter only after it opened the
+// shared segment (syscall-server/src/rootless_agent.rs arm), and gets no
+// listener when prctl(PR_SET_NO_NEW_PRIVS) or seccomp() fails
+// (syscall-server/src/seccomp_notifier.rs listen); without one the loader's
+// BPF syscalls reach the kernel, so the caller must stop here.
+// The listener fd is the evidence instead of the Seccomp field of
+// /proc/self/status, which is also 2 under a filter inherited from a
+// container runtime.
+func checkSyscallServerStarted(fdDir, shmPath string) error {
+	entries, err := os.ReadDir(fdDir)
+	if err != nil {
+		return fmt.Errorf("bpftime: list open files: %w", err)
+	}
+	for _, e := range entries {
+		// An fd closed since ReadDir, as the one ReadDir used, is skipped.
+		if target, err := os.Readlink(filepath.Join(fdDir, e.Name())); err == nil && target == seccompListenerLink {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("bpftime: the syscall server did not start, so BPF would run in the kernel. Either it refused a shared segment file it did not write, for example one left by another bpftime version: remove %s if no bpftime session uses it. Or the kernel or a sandbox seccomp profile refused prctl(PR_SET_NO_NEW_PRIVS) or seccomp(): allow both syscalls", shmPath)
 }
 
 // checkDynamicallyLinked returns an error when the ELF executable at path has

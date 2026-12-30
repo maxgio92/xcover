@@ -8,13 +8,13 @@ should start with the [README](../README.md).
 | Path | Responsibility |
 |---|---|
 | `main.go` | Entry point, calls `pkg/cmd.Execute`. |
-| `bpf/trace.bpf.c` | The single BPF program attached to every function. `bpf/vmlinux.h` is generated at build time. |
+| `bpf/trace.bpf.c` | The single BPF program attached to every function. `bpf/vmlinux.h` is committed; the build regenerates it with bpftool only when it is absent. |
 | `pkg/cmd` | Cobra commands: `run`, `wait`, `status`, `stop`, `merge`; `agent` under the `userspace` build tag. `pkg/cmd/common` holds PID-file helpers, `pkg/cmd/options` the shared logger plumbing. |
 | `pkg/trace` | Core: function resolvers, C++ and Rust demangling, scope filtering, the tracee model, the tracer event loop, report assembly. |
-| `pkg/probe` | libbpfgo wrapper: loads the embedded BPF object, attaches uprobes, polls the ring buffer. `pkg/probe/output` receives the compiled object. |
+| `pkg/probe` | gobpfgo wrapper: loads the embedded BPF object, attaches uprobes, polls the ring buffer. `pkg/probe/output` receives the compiled object. |
 | `pkg/coverage` | The `CoverageReport` type and its JSON encoding. |
 | `pkg/healthcheck` | Unix-socket readiness server and client behind `xcover wait`. |
-| `pkg/bpftime` | Userspace BPF mode: embeds bpftime shared libraries, re-execs xcover with the syscall server preloaded, extracts the agent. Stubbed out without the `userspace` tag. |
+| `pkg/bpftime` | Userspace BPF mode: embeds bpftime shared libraries, re-execs xcover with the syscall server preloaded, refuses a statically linked binary, extracts the agent. Stubbed out without the `userspace` tag. |
 | `pkg/static` | Plain `.symtab` reader. Not used by the CLI path. |
 | `internal/settings` | Command name and the fixed `/tmp/xcover.{pid,log,sock}` paths. |
 | `internal/output` | Terminal status bar. |
@@ -23,7 +23,6 @@ should start with the [README](../README.md).
 | `benchmark/` | Per-call latency benchmark with its own Makefile and C targets. |
 | `demo/` | asciinema demo scripts, one directory per scenario; see `demo/README.md`. |
 | `docs/docs.go` | Generates the CLI reference and `README.md` from `README.md.tpl`. |
-| `libbpfgo/` | Git submodule providing libbpf and its Go bindings. |
 
 ## Pipeline
 
@@ -106,12 +105,13 @@ collapse into one entry.
 ### 3 and 4. Load and attach
 
 `pkg/probe` embeds `output/trace.bpf.o` with `go:embed`, loads it through
-libbpfgo with `SkipMemlockBump` (the kernel accounts BPF memory to the memcg
-since 5.11), and sets the expected attach type to `TRACE_UPROBE_MULTI`.
+gobpfgo, a pure Go port of libbpf, and sets the expected attach type to
+`TRACE_UPROBE_MULTI`. gobpfgo raises `RLIMIT_MEMLOCK` only on a kernel that
+does not account BPF memory to the memcg (before 5.11).
 
 `UserTracer.attachProbe` in `tracer.go` splits offsets into batches of 65536
 (`bpfUprobeMultiAttachMaxOffsets`) and calls
-`AttachUprobeMulti(-1, exePath, offsets, cookies)` per batch. libbpf passes the
+`AttachUprobeMulti` with the offsets and cookies per batch. gobpfgo passes the
 offset and cookie arrays to the kernel by pointer, so the batch is bounded only
 by the kernel cap `MAX_UPROBE_MULTI_CNT` (1<<20) per link; 65536 keeps the
 per-syscall arrays small while staying well below it. The PID argument `-1`
@@ -157,17 +157,30 @@ exit. The program only fires on function entry; there is no return probe.
 the object is built with `XCOVER_DEBUG`, which `make xcover BPF_DEBUG=1` adds.
 
 Userspace polls the ring buffer with a 60 ms timeout into a channel of 4096
-events. A single consumer goroutine (`processEvents`) receives from that channel
-and `handleEvent` decodes the cookie and stores it in the `ack` map.
+events. With `--userspace-bpf` it pauses 1 ms after a poll that returned
+records, because under bpftime each `epoll_wait` is a seccomp round trip that
+returns as soon as one record is in the ring, so the reader would otherwise
+never sleep while records arrive. A single consumer goroutine (`processEvents`)
+receives from that channel and `handleEvent` decodes the cookie and stores it
+in the `ack` map.
 
 ### 7. Report
 
 On `SIGINT` or `SIGTERM` the tracer first destroys the links, which detaches the
-probes so no new events are produced. It then keeps consuming the event channel
-until no event has arrived for 150 ms (`drainQuietPeriod`) and writes
-`xcover-report.json` in the current directory when `--report` is true. The quiet
-period is a heuristic, not a completion signal; the comment on
-`drainQuietPeriod` in `tracer.go` states what it does not guarantee. After the
+probes. `Probe.DrainEventBuf` then ends the poll loop and reads the records
+still in the ring buffer with `ring_buffer__consume`, while the consumer
+goroutine is still receiving. In kernel mode link release waits for running
+handlers, so no new events are produced and one consume reads every record.
+With `--userspace-bpf` detach does not stop the writers: closing a link only
+clears its slot in bpftime's shared memory, and the agent in the traced process
+keeps running the program. A consume also stops, without error, at a record
+that is reserved but not yet submitted, and leaves the committed records behind
+it unread. So in that mode the drain repeats the consume until no record has
+arrived for 150 ms (`evtRingBufDrainQuietPeriod`). That quiet period is a
+heuristic, not a completion signal: a writer held between reserve and submit
+for longer loses its record and those behind it. The
+consumer empties the event channel and the tracer writes `xcover-report.json`
+in the current directory when `--report` is true. After the
 drain, `warnDrops` reads the `drops` counter through `Probe.Drops` and logs a
 warning when it is not zero, whether or not `--report` is set. The warning
 names both causes and their remedies: a full ring buffer (raise
@@ -210,13 +223,44 @@ fails the PID file is kept.
 ## Userspace BPF mode
 
 With the `userspace` build tag, `pkg/bpftime` embeds `bpftime-syscall-server.so`
-and `bpftime-agent.so` from `pkg/bpftime/libs`. When `--userspace-bpf` is set,
-`EnsureSyscallServer` writes the syscall server into a `memfd`, prepends
-`/proc/self/fd/N` to `LD_PRELOAD`, sets `XCOVER_BPFTIME_LOADED=1` and re-execs
-xcover. The re-executed process handles BPF syscalls in userspace. The tracee
-must load the agent through `LD_PRELOAD`; `xcover agent extract` writes it to a
-temporary file and prints the path. See
-[userspace-bpf.md](userspace-bpf.md).
+and `bpftime-agent.so` from `pkg/bpftime/libs`, where `make bpftime-libs` puts
+them. When `--userspace-bpf` is set, `EnsureSyscallServer` writes the syscall
+server into a `memfd` and re-execs xcover with the environment built by
+`reexecEnv`: `/proc/self/fd/N` placed first in `LD_PRELOAD`, ahead of any value
+already there, and `XCOVER_BPFTIME_LOADED=1` and `BPFTIME_GO_SECCOMP=1` each
+set once. The first variable stops the re-executed process from re-executing
+again. `--detach` forks the daemon first, so the re-exec happens in the
+daemon.
+
+gobpfgo issues raw syscalls and never calls libc, so the syscall server
+cannot see them through libc symbol interposition. `BPFTIME_GO_SECCOMP` makes
+it install a seccomp filter with a user notification listener instead, and
+its threads in the xcover process serve the trapped `bpf`, `perf_event_open`
+and related syscalls in userspace. Seccomp user notification is therefore a
+runtime requirement: the kernel must support it and the container seccomp
+profile must allow the `seccomp` and `prctl` syscalls.
+
+`LD_PRELOAD` is honoured only by the dynamic linker, so the userspace binary
+is dynamically linked. `make xcover-userspace` builds it with
+`CGO_ENABLED=1` and `-ldflags=-linkmode=external`, and `pkg/bpftime/cgo.go`
+imports `C` under the `userspace` tag so that the link is dynamic whatever
+the other packages import. cgo is required for a second reason: bpftime's
+threads in the xcover process can be the ones that handle `SIGINT` or
+`SIGTERM`, and the Go signal handler runs on a thread the Go runtime did not
+create only when `runtime/cgo` is linked. A dynamically linked build without
+cgo (`CGO_ENABLED=0 go build -buildmode=pie`) loads the syscall server but
+exits with `fatal: bad g in signal handler` on some stops and writes no
+report, so `EnsureSyscallServer` returns an error in a userspace build
+without cgo. Before the re-exec, `checkDynamicallyLinked` reads
+`/proc/self/exe` and returns an error when it has no `PT_INTERP` program
+header, so a static binary refuses to start userspace mode instead of
+running with the preload ignored. The default `xcover` binary is built with
+`CGO_ENABLED=0` and compiles only the package's stub.
+
+The tracee must load the agent through `LD_PRELOAD`; `xcover agent extract`
+writes it to a temporary file and prints the path. See
+[userspace-bpf.md](userspace-bpf.md) for the build prerequisites and the run
+steps.
 
 ## Known issues in the code
 

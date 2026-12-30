@@ -167,6 +167,22 @@ error. Stop any running xcover or other bpftime process that uses the
 segment. Then remove the file (`rm /dev/shm/bpftime_maps_shm`, or `bpftimetool
 remove`) before the new value takes effect.
 
+## `refusing the bpftime shared segment <path>`
+
+Printed by `xcover run --userspace-bpf` (`CheckShm` in
+`pkg/bpftime/bpftime.go`) before the bpftime syscall server is loaded.
+
+**Cause.** The file at `<path>` exists and is not a regular file owned by the
+user that runs xcover; the message names its owner. bpftime would map it
+whoever owns it, so its owner would control the programs xcover runs. Root is
+refused too, for example on a file left by an unprivileged
+`xcover run --userspace-bpf`.
+
+**Fix.** Remove the file once no bpftime session uses it, or run xcover as
+the user that owns it. When the message says the path is not a regular file,
+set `BPFTIME_GLOBAL_SHM_NAME` to a segment name or unset it. See
+[userspace-bpf.md](userspace-bpf.md#running-as-different-users).
+
 ## `--pid is not enforced by bpftime; drop --pid or run without --userspace-bpf`
 
 Printed by `xcover run` (`pkg/cmd/run/run.go`) before the daemon starts, so
@@ -367,6 +383,24 @@ thread group` means the probe itself failed; the wrapped error names the
 reason. Treat it the same way, since the report may undercount for the same
 reason.
 
+## `no function was hit: in userspace mode a process is traced when it starts with the bpftime agent preloaded`
+
+Logged as a warning by `xcover run --userspace-bpf` before the report is
+written, when the session ends with no function hit. The run continues; the
+exit code and the report do not change. Kernel mode does not log it.
+
+**Cause.** The bpftime agent attaches inside the traced process, and xcover
+gets no error when it does not (`warnNoHits` in `pkg/trace/tracer.go`). The
+traced process started without `LD_PRELOAD`, started as another user, started
+before `xcover wait` returned or while another bpftime tool was starting or
+stopping, or started after `/dev/shm/bpftime_maps_shm` was removed. The same warning appears when the
+program called none of the traced functions or was not run.
+
+**Fix.** Start the program after `xcover wait` returns, with
+`LD_PRELOAD=$(xcover agent extract)`, as the user that runs xcover, and
+while no other bpftime tool starts or stops on the host. See
+[userspace-bpf.md](userspace-bpf.md#a-session-that-records-no-hit).
+
 ## `xcover-report.json` is missing after the session
 
 **Cause.** The report is written when the daemon receives `SIGINT` or
@@ -408,6 +442,8 @@ file` or an earlier error. Stop with `xcover stop` or `Ctrl-C`, never
   container-local PID selects a different process on the host.
 - `--pid` was set on a kernel that filters `uprobe_multi` by thread; see the
   warning section above.
+- In userspace BPF mode the bpftime agent did not attach, so nothing was
+  recorded; see the `no function was hit` warning section above.
 
 **Fix.** Read `/tmp/xcover.log`, then narrow the probe set with
 `--scope project`, `--include` or `--exclude`. For the drops warning, raise

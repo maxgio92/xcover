@@ -7,6 +7,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/maxgio92/xcover/internal/settings"
+	"github.com/maxgio92/xcover/internal/utils"
 	"github.com/maxgio92/xcover/pkg/coverage"
 	"github.com/maxgio92/xcover/pkg/healthcheck"
 	"github.com/maxgio92/xcover/pkg/probe"
@@ -33,24 +35,10 @@ const (
 
 var (
 	ReportFileName = fmt.Sprintf("%s-report.json", settings.CmdName)
-	// drainQuietPeriod is how long the event consumer keeps receiving after
-	// shutdown starts without any event arriving before it gives up.
-	//
-	// This is a heuristic, not a completion signal. An empty event channel
-	// for that long does not prove the ring or an in-flight poll callback has
-	// been drained: ring_buffer__poll returning on its epoll timeout
-	// (probe.evtRingBufPollTimeout, 60 ms) consumes nothing, and a poller
-	// descheduled past the quiet period loses its batch to RingBuffer.Stop.
-	// The uprobes are detached first, so the ring is quiescent; the
-	// deterministic fix is one ring_buffer__consume after the poll goroutine
-	// has stopped, which the pinned libbpfgo does not expose yet. Until it
-	// does, that loss is a known limitation left for a follow-up. Tests
-	// shorten it.
-	drainQuietPeriod = 150 * time.Millisecond
 	// HealthCheckSockPath is kept as an alias of settings.HealthCheckSockPath
 	// for existing callers; internal/settings is the source of truth so
-	// cgo-free consumers (e.g. e2e tests) can reference it without pulling
-	// in this package's libbpf dependency.
+	// consumers that only need the path (e.g. e2e tests) can reference it
+	// without importing this package and its BPF dependencies.
 	HealthCheckSockPath = settings.HealthCheckSockPath
 )
 
@@ -65,7 +53,14 @@ type Probe interface {
 	Init(ctx context.Context) error
 	Attach(ctx context.Context, exePath string, offsets, cookies []uint64) error
 	InitEventBuf(ctx context.Context) (chan []byte, error)
-	PollEventBuf()
+	// PollEventBuf polls the events buffer until DrainEventBuf or
+	// CloseEventBuf, returning nil, or until a poll fails, returning that
+	// error.
+	PollEventBuf() error
+	// DrainEventBuf ends the poll loop and delivers the records still in the
+	// events buffer to the events channel, blocking while that channel is
+	// full. Nothing is sent on the channel after it returns.
+	DrainEventBuf() error
 	CloseEventBuf()
 	DetachLinks()
 	CloseBPFMod()
@@ -198,9 +193,11 @@ func (t *UserTracer) Run(ctx context.Context) error {
 	}()
 
 	// Defers run LIFO: CloseBPFMod must be registered before CloseEventBuf so
-	// it runs second, after CloseEventBuf stops the ring buffer poll goroutine.
-	// Registering it before attach also detaches the links created by the
-	// batches that succeeded when a later batch or InitEventBuf fails.
+	// it runs second, after the ring buffer reader is closed. DrainEventBuf,
+	// called on every path once polling has started, ends the poll loop.
+	// CloseEventBuf then closes the reader.
+	// Registering CloseBPFMod before attach also detaches the links created
+	// by the batches that succeeded when a later batch or InitEventBuf fails.
 	defer t.probe.CloseBPFMod()
 
 	// Attach one uprobe per function to trace. Fail before signalling
@@ -218,7 +215,7 @@ func (t *UserTracer) Run(ctx context.Context) error {
 	defer t.probe.CloseEventBuf()
 
 	stop := make(chan struct{})
-	wg := t.startPipeline(eventsCh, stop)
+	wg, pollErr := t.startPipeline(eventsCh, stop)
 
 	// Signal via the UDS that the tracer is ready,
 	// that is, it's consuming function events.
@@ -228,50 +225,90 @@ func (t *UserTracer) Run(ctx context.Context) error {
 	// Print status bar.
 	go t.printStatusBar(ctx, eventsCh)
 
-	return t.waitAndReport(ctx, stop, wg)
+	return t.waitAndReport(ctx, pollErr, stop, wg)
 }
 
 // startPipeline starts polling the ring buffer and spawns the goroutine that
-// consumes events from it until stop is closed, tracked by the returned
-// WaitGroup so the caller can wait for it to drain on shutdown.
-func (t *UserTracer) startPipeline(eventsCh <-chan []byte, stop <-chan struct{}) *sync.WaitGroup {
-	// Because it is blocking, run ring_buffer__poll() in a non-locked goroutine,
-	// hence outside of InitEventBuf(), because of CGO callback from C which can make
-	// the go runtime to lock goroutine to the thread.
-	go t.probe.PollEventBuf()
+// consumes events from it until stop is closed. Both are tracked by the
+// returned WaitGroup, so on shutdown the caller can wait for the consumer to
+// drain and for the poller to have reported its outcome. The returned channel
+// receives the poll failure, if any; a poller stopped by DrainEventBuf sends
+// nothing.
+func (t *UserTracer) startPipeline(eventsCh <-chan []byte, stop <-chan struct{}) (*sync.WaitGroup, <-chan error) {
+	var wg sync.WaitGroup
+
+	// PollEventBuf blocks until DrainEventBuf, so it runs in its own goroutine.
+	pollErr := make(chan error, 1)
+	wg.Go(func() {
+		if err := t.probe.PollEventBuf(); err != nil {
+			pollErr <- err
+		}
+	})
 
 	t.logger.Debug().Msg("consuming events from ring buffer")
 
-	var wg sync.WaitGroup
 	wg.Go(func() {
 		t.processEvents(eventsCh, stop)
 	})
 
-	return &wg
+	return &wg, pollErr
 }
 
-// waitAndReport blocks until ctx is cancelled, detaches the uprobes so no new
-// events are produced, closes stop so the consumer drains what is still in
-// flight, waits for it, then writes the coverage report. The health check
-// listener is stopped by Run's deferred ShutdownListener call.
-func (t *UserTracer) waitAndReport(ctx context.Context, stop chan<- struct{}, wg *sync.WaitGroup) error {
-	// Waiting for signals.
-	<-ctx.Done()
-	t.logger.Debug().Msg("received signal")
+// waitAndReport blocks until ctx is cancelled or the ring buffer poll fails,
+// detaches the uprobes, has the probe deliver
+// what is left in the ring while the consumer is still receiving, closes
+// stop so the consumer empties the events channel, waits for it, then writes
+// the coverage report. After a poll or drain failure, whether it ends the
+// wait or happens during shutdown, the report still covers the events
+// consumed so far and the error is returned. The health check listener
+// is stopped by Run's deferred ShutdownListener call.
+func (t *UserTracer) waitAndReport(ctx context.Context, pollErr <-chan error, stop chan<- struct{}, wg *sync.WaitGroup) error {
+	var runErr error
+	pollFailed := func(err error) {
+		runErr = errors.Wrap(err, "ring buffer poll failed, the report is incomplete")
+		t.logger.Error().Err(err).Msg("ring buffer poll failed")
+	}
+	select {
+	case <-ctx.Done():
+		t.logger.Debug().Msg("received signal")
+	case err := <-pollErr:
+		pollFailed(err)
+	}
 
-	// Detach before draining: the drain is bounded by a quiet period, so
-	// events must stop being produced for it to terminate and to be complete.
+	// Detach before draining: in kernel mode the ring is then no longer
+	// written, so one pass over it is complete. Under bpftime the drain
+	// keeps reading for a quiet period instead; see Probe.DrainEventBuf.
 	t.probe.DetachLinks()
+	// The consumer keeps receiving until stop is closed, so a drain that
+	// fills the events channel is not blocked forever.
+	drainErr := t.probe.DrainEventBuf()
 	close(stop)
 
-	// Waiting for the consumer to drain.
+	// Waiting for the consumer to drain and the poller to return.
 	wg.Wait()
+	// The poller runs until the drain, so it can still fail after
+	// cancellation was observed; that report is short as well.
+	if runErr == nil {
+		select {
+		case err := <-pollErr:
+			pollFailed(err)
+		default:
+		}
+	}
+	if drainErr != nil && runErr == nil {
+		runErr = errors.Wrap(drainErr, "ring buffer drain failed, the report is incomplete")
+		t.logger.Error().Err(drainErr).Msg("ring buffer drain failed")
+	}
 	t.logger.Info().Msg("terminating...")
 
 	t.warnDrops()
 	t.warnPIDFilter()
+	// A poll failure already explains missing hits.
+	if runErr == nil {
+		t.warnNoHits()
+	}
 
-	return t.writeReport(ReportFileName)
+	return stderrors.Join(runErr, t.writeReport(ReportFileName))
 }
 
 // warnDrops reads the BPF drop counter and warns when calls could not be
@@ -317,6 +354,19 @@ func (t *UserTracer) warnPIDFilter() {
 	ev.Err(t.pidFilterErr).Msg("could not check whether the kernel filters uprobe_multi by thread group; the report may undercount on a multithreaded target, use a kernel with commit 46ba0e49b642 (6.6.35, 6.9.5, 6.10 or newer) or drop --pid")
 }
 
+// warnNoHits warns when a userspace mode session acked no function. The
+// bpftime agent attaches inside the traced process and xcover gets no error
+// when it does not, so an empty session is the only sign that the process
+// may have run untraced. It cannot be told apart from a program that called
+// no traced function. Kernel mode has no such cause and stays silent.
+func (t *UserTracer) warnNoHits() {
+	if !t.userspaceBPF || utils.LenSyncMap(&t.ack) > 0 {
+		return
+	}
+	t.logger.Warn().
+		Msg("no function was hit: in userspace mode a process is traced when it starts with the bpftime agent preloaded (LD_PRELOAD=$(xcover agent extract)) while xcover is running, as the same user, and while no other bpftime session starts or stops; the traced process may have run untraced, see docs/userspace-bpf.md")
+}
+
 // kernelRelease returns the running kernel release from uname, or "unknown"
 // when uname fails.
 func kernelRelease() string {
@@ -330,15 +380,24 @@ func kernelRelease() string {
 // attachProbe attaches the probe to every tracee function in uprobe_multi
 // sized batches and returns the first batch failure; links created by earlier
 // batches are left for CloseBPFMod to destroy.
+//
+// The probe receives the executable as an absolute path: the loader searches
+// PATH for a name without a slash on the single uprobe path, so a bare name
+// would not mean the file in the current directory.
 func (t *UserTracer) attachProbe(ctx context.Context) error {
 	batchSize := bpfUprobeMultiAttachMaxOffsets
+
+	exePath, err := filepath.Abs(t.tracee.exePath)
+	if err != nil {
+		return errors.Wrapf(err, "error resolving the absolute path of %s", t.tracee.exePath)
+	}
 
 	offsets, cookies := t.tracee.GetFuncProbes()
 
 	for i := 0; i < len(offsets); i += batchSize {
 		end := min(i+batchSize, len(offsets))
 
-		if err := t.probe.Attach(ctx, t.tracee.exePath, offsets[i:end], cookies[i:end]); err != nil {
+		if err := t.probe.Attach(ctx, exePath, offsets[i:end], cookies[i:end]); err != nil {
 			return errors.Wrap(err, "error attaching probe")
 		}
 	}
@@ -346,16 +405,18 @@ func (t *UserTracer) attachProbe(ctx context.Context) error {
 	return nil
 }
 
-// processEvents handles events until stop is closed, then keeps receiving
-// until no event has arrived for drainQuietPeriod, so events still buffered
-// in the channel or surfaced by a poll callback are acked before the report
-// is written. The caller detaches the uprobes before closing stop, so no new
-// records are committed during the drain. A poll callback delayed past the
-// quiet period can still lose its batch; see drainQuietPeriod.
+// processEvents handles events until stop is closed, then handles what the
+// events channel still holds, so every event is acked before the report is
+// written. A closed events channel ends it at once, since a receive from one
+// never blocks. The caller closes stop after Probe.DrainEventBuf returned,
+// so the channel has no sender left by then.
 func (t *UserTracer) processEvents(events <-chan []byte, stop <-chan struct{}) {
 	for {
 		select {
-		case data := <-events:
+		case data, ok := <-events:
+			if !ok {
+				return
+			}
 			t.handleEvent(data)
 		case <-stop:
 			t.drainEvents(events)
@@ -364,33 +425,18 @@ func (t *UserTracer) processEvents(events <-chan []byte, stop <-chan struct{}) {
 	}
 }
 
-// drainEvents handles events until drainQuietPeriod elapses without one. An
-// empty channel for that long is taken as the ring being empty; it is not a
-// guarantee (see drainQuietPeriod).
+// drainEvents handles events until the channel is empty. With no sender left
+// an empty channel is final.
 func (t *UserTracer) drainEvents(events <-chan []byte) {
-	quiet := time.NewTimer(drainQuietPeriod)
-	defer quiet.Stop()
-
 	for {
 		select {
-		case data := <-events:
-			t.handleEvent(data)
-			// Go 1.23+ timer channels are synchronous, so Reset alone is
-			// enough: no stale tick can be delivered after it.
-			quiet.Reset(drainQuietPeriod)
-		case <-quiet.C:
-			// When the timer and the channel are both ready select picks at
-			// random, so returning here could leave events queued for
-			// RingBuffer.Stop to discard. Only return once the channel has
-			// been observed empty; an event found here renews the quiet
-			// period so a producer that wakes up late keeps its batch.
-			select {
-			case data := <-events:
-				t.handleEvent(data)
-				quiet.Reset(drainQuietPeriod)
-			default:
+		case data, ok := <-events:
+			if !ok {
 				return
 			}
+			t.handleEvent(data)
+		default:
+			return
 		}
 	}
 }

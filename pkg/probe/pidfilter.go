@@ -52,7 +52,7 @@ type uprobeMultiLinkCreateAttr struct {
 // reaches the path check. libbpf runs that probe for USDT auto-attach; the
 // explicit uprobe_multi attach xcover uses does not consult it.
 func (p *Probe) CheckPIDFilter() error {
-	return pidFilterVerdict(linkCreateUprobeMulti(p.bpfProg.FileDescriptor(), "/", -1))
+	return pidFilterVerdict(linkCreateUprobeMulti(p.bpfProg.FD(), "/", -1))
 }
 
 // pidFilterVerdict maps the outcome of the probing link_create to the

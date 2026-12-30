@@ -13,36 +13,12 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          submodules: recursive
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: go.mod
 
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            clang \
-            gcc \
-            make \
-            pkg-config \
-            libelf-dev \
-            zlib1g-dev
-
-      # go fix has to type-check the package, which needs libbpfgo's cgo
-      # headers. The system/apt libbpf is too old (e.g. missing
-      # BPF_MAP_TYPE_ARENA), so build libbpfgo's own vendored libbpf
-      # instead, same as ci.yml's build/test/vet jobs do via `make xcover`
-      # and `make test-integration`.
-      - name: Build libbpfgo (static)
-        run: make libbpfgo-static
-
       - name: Run go fix
-        env:
-          CGO_CFLAGS: "-I ${{ github.workspace }}/libbpfgo/output"
-          CGO_LDFLAGS: "-lelf -lz ${{ github.workspace }}/libbpfgo/output/libbpf/libbpf.a"
         run: go fix ./...
 
       - name: Open PR if changes

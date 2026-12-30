@@ -70,28 +70,20 @@ ROOTDIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
 ARCH   := $(subst x86_64,x86,$(shell uname -m))
 GOARCH := $(subst x86,amd64,$(subst aarch64,arm64,$(ARCH)))
 
-# libbpfgo / libbpf static linking.
-LIBBPFGO     := $(ROOTDIR)/libbpfgo
-CGO_CFLAGS   = "-I $(LIBBPFGO)/output"
-CGO_LDFLAGS  = "-lelf -lz $(LIBBPFGO)/output/libbpf/libbpf.a"
-
 # bpftime shared libraries (embedded into the xcover binary at build time).
 # Must be built with: make -C $(ROOTDIR) bpftime-libs
 BPFTIME_AGENT := $(ROOTDIR)/pkg/bpftime/libs/bpftime-agent.so
 
-.PHONY: all hit idle miss bench bench-kernel bench-userspace libbpfgo-static clean clean-miss bench-report bench-compare
+.PHONY: all hit idle miss bench bench-kernel bench-userspace clean clean-miss bench-report bench-compare
 
 all: hit idle miss
 
-## bench-kernel: build libbpfgo-static, C targets, and run kernel uprobe benchmarks.
+## bench-kernel: build the C targets and run kernel uprobe benchmarks.
 ## Requires sudo (CAP_BPF + CAP_PERFMON).
-bench-kernel: libbpfgo-static
+bench-kernel:
 	$(MAKE) clean-miss
 	$(MAKE) all N=$(N)
 	@sudo \
-	CC=gcc \
-	CGO_CFLAGS=$(CGO_CFLAGS) \
-	CGO_LDFLAGS=$(CGO_LDFLAGS) \
 		GOARCH=$(GOARCH) \
 		go test -bench=. -run='^$$' -v \
 			-benchtime=$(BENCHTIME) \
@@ -99,13 +91,13 @@ bench-kernel: libbpfgo-static
 			.
 	$(MAKE) clean
 
-## bench-userspace: build prereqs and run userspace BPF benchmarks (no sudo).
+## bench-userspace: build the C targets and run userspace BPF benchmarks (no sudo).
 ## Requires bpftime libs: make -C $(ROOTDIR) bpftime-libs
 ## BPFTIME_MAX_FD_COUNT sizes bpftime's fake-fd pool. Each uprobe consumes
 ## about 3 slots (perf event, link, spare), so the miss scenario with
 ## N=10000 needs more than 30000; 65536 leaves headroom. Undersizing fails
 ## attaches and the ring buffer epoll with ENOSPC.
-bench-userspace: libbpfgo-static
+bench-userspace:
 	@if [ ! -f "$(BPFTIME_AGENT)" ] || [ ! -s "$(BPFTIME_AGENT)" ]; then \
 		echo "ERROR: bpftime agent library not found: $(BPFTIME_AGENT)"; \
 		echo "       Run: make -C $(ROOTDIR) bpftime-libs"; \
@@ -115,20 +107,15 @@ bench-userspace: libbpfgo-static
 	$(MAKE) all N=$(N)
 	rm -f /dev/shm/bpftime_maps_shm
 	CC=gcc \
-	CGO_CFLAGS=$(CGO_CFLAGS) \
-	CGO_LDFLAGS=$(CGO_LDFLAGS) \
+	CGO_ENABLED=1 \
 	GOARCH=$(GOARCH) \
 	BPFTIME_SHM_MEMORY_MB=2048 \
 	BPFTIME_MAX_FD_COUNT=65536 \
-		go test -tags userspace -bench=. -run='^$$' -v \
+		go test -tags userspace -ldflags='-linkmode=external' -bench=. -run='^$$' -v \
 			-benchtime=1x \
 			-count=$(COUNT) \
 			.
 	$(MAKE) clean
-
-## libbpfgo-static: build libbpfgo and libbpf as a static library.
-libbpfgo-static:
-	@$(MAKE) -C $(ROOTDIR) libbpfgo-static
 
 ## hit: compile the hit scenario target binary.
 hit: target/hit/hit

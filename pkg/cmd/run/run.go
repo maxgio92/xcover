@@ -230,14 +230,35 @@ func (o *Options) setup() {
 }
 
 // preflight warns on an old-looking kernel and validates privileges before
-// any BPF object is loaded.
+// any BPF object is loaded. In userspace mode it also checks that bpftime's
+// lock file can be opened and that an existing shared segment file belongs to
+// the current user.
 func (o *Options) preflight() error {
-	return preflight.Run(
+	if err := preflight.Run(
 		preflight.WithSkip(o.skipPreflight),
 		preflight.WithUserspaceBPF(o.userspaceBPF),
 		preflight.WithLogger(o.Logger),
-	)
+	); err != nil {
+		return err
+	}
+
+	if o.userspaceBPF {
+		if err := checkLifecycleLock(); err != nil {
+			return err
+		}
+
+		return checkShm(bpftimeShmPath(os.LookupEnv))
+	}
+
+	return nil
 }
+
+// checkLifecycleLock and checkShm are swapped by tests to observe the
+// userspace preflight.
+var (
+	checkLifecycleLock = bpftime.CheckLifecycleLock
+	checkShm           = bpftime.CheckShm
+)
 
 // validatePID checks the --pid flag. libbpf maps 0 to xcover's own PID and
 // treats any negative pid as unfiltered, so a stray negative value would
@@ -380,20 +401,11 @@ func bpftimeShmMemoryMiB(lookupEnv func(string) (string, bool)) int {
 // get_global_shm_name, default bpftime_maps_shm). The syscall server opens it
 // with open_or_create, so an existing file keeps its size and the
 // BPFTIME_SHM_MEMORY_MB value applies only when the file is created.
-const (
-	bpftimeShmNameEnv     = "BPFTIME_GLOBAL_SHM_NAME"
-	bpftimeShmNameDefault = "bpftime_maps_shm"
-	bpftimeShmDir         = "/dev/shm"
-)
+const bpftimeShmDir = "/dev/shm"
 
 // bpftimeShmPath returns the path of the segment file bpftime opens.
 func bpftimeShmPath(lookupEnv func(string) (string, bool)) string {
-	name, ok := lookupEnv(bpftimeShmNameEnv)
-	if !ok {
-		name = bpftimeShmNameDefault
-	}
-
-	return filepath.Join(bpftimeShmDir, name)
+	return filepath.Join(bpftimeShmDir, bpftime.ShmName(lookupEnv))
 }
 
 // bpftimeShmSegment returns the size in bytes of the segment bpftime will use

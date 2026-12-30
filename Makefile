@@ -28,16 +28,6 @@ ifdef BPF_DEBUG
 override CFLAGS += -DXCOVER_DEBUG
 endif
 
-# libbpf
-
-BPFTOOL := bpftool
-BPFTOOL_GIT := https://github.com/libbpf/bpftool.git
-
-# libbpfgo
-
-LIBBPFGO_GIT := https://github.com/aquasecurity/libbpfgo.git
-LIBBPFGO := libbpfgo
-
 BPFTIME := bpftime-libs
 
 # frontend
@@ -45,47 +35,40 @@ BPFTIME := bpftime-libs
 LDFLAGS = # ASLR and PIE don't hurt. "-linkmode external -extldflags '-no-pie'"
 GO_BUILD_FLAGS ?= # CI sets this to -cover to collect coverage from the binary and -tags e2etest so the e2e suite can cap the seen_funcs map.
 GO_TEST_FLAGS ?= # CI sets this to -cover plus -args -test.gocoverdir=DIR to collect coverage.
-CGO_CFLAGS = "-I $(current_dir)/$(LIBBPFGO)/output" # Include libbpfgo headers.
-CGO_LDFLAGS = "-lelf -lz $(current_dir)/$(LIBBPFGO)/output/libbpf/libbpf.a" # Statically link to libbpf.
-
-COMPILE_MODES := dynamic static
 
 .PHONY: $(PROGRAM)
-$(PROGRAM): $(LIBBPFGO)-static $(PROGRAM)/bpf $(PROGRAM)/frontend
+$(PROGRAM): $(PROGRAM)/bpf $(PROGRAM)/frontend
 
 .PHONY: $(PROGRAM)/frontend
 $(PROGRAM)/frontend:
-	CC=gcc \
-	CGO_CFLAGS=$(CGO_CFLAGS) \
-	CGO_LDFLAGS=$(CGO_LDFLAGS) \
+	CGO_ENABLED=0 \
 		GOARCH=$(GOARCH) \
 		go build $(GO_BUILD_FLAGS) -ldflags=${LDFLAGS} -v -o ${PROGRAM} .
 
 # xcover-userspace: build with bpftime userspace BPF support.
+#
+# The binary must be dynamically linked: the bpftime syscall server is
+# injected through LD_PRELOAD, which the dynamic loader honours and a static
+# binary ignores. cgo plus the external linker yields the dynamic ELF. cgo is
+# also what lets xcover survive a signal handled on a bpftime thread
+# (pkg/bpftime/cgo.go), so -buildmode=pie with CGO_ENABLED=0 is no substitute.
 .PHONY: $(PROGRAM)-userspace
-$(PROGRAM)-userspace: $(LIBBPFGO)-static $(BPFTIME) $(PROGRAM)/bpf
+$(PROGRAM)-userspace: $(BPFTIME) $(PROGRAM)/bpf
 	CC=gcc \
-	CGO_CFLAGS=$(CGO_CFLAGS) \
-	CGO_LDFLAGS=$(CGO_LDFLAGS) \
+	CGO_ENABLED=1 \
 		GOARCH=$(GOARCH) \
-		go build $(GO_BUILD_FLAGS) -tags userspace -ldflags=${LDFLAGS} -v -o ${PROGRAM}-userspace .
+		go build $(GO_BUILD_FLAGS) -tags userspace -ldflags='-linkmode=external' -v -o ${PROGRAM}-userspace .
 
 .PHONY: test
 test: TEST_PATH ?= ./...
-test: $(LIBBPFGO)-static | $(PROGRAM)/bpf
-	CC=gcc \
-	CGO_CFLAGS=$(CGO_CFLAGS) \
-	CGO_LDFLAGS=$(CGO_LDFLAGS) \
-		GOARCH=$(GOARCH) \
+test: | $(PROGRAM)/bpf
+	GOARCH=$(GOARCH) \
 		go test -ldflags=${LDFLAGS} -v $(TEST_PATH) $(GO_TEST_FLAGS)
 
 .PHONY: test-integration
 test-integration: TEST_PATH ?= ./...
-test-integration: $(LIBBPFGO)-static | $(PROGRAM)/bpf
-	CC=gcc \
-	CGO_CFLAGS=$(CGO_CFLAGS) \
-	CGO_LDFLAGS=$(CGO_LDFLAGS) \
-		GOARCH=$(GOARCH) \
+test-integration: | $(PROGRAM)/bpf
+	GOARCH=$(GOARCH) \
 		go test -tags integration -ldflags=${LDFLAGS} -v $(TEST_PATH) $(GO_TEST_FLAGS)
 
 .PHONY: test-e2e
@@ -94,11 +77,24 @@ test-e2e:
 	XCOVER_E2E_BIN=$(current_dir)/$(PROGRAM) \
 		go test -count=1 -tags e2e -v $(TEST_PATH)
 
+.PHONY: test-e2e-userspace
+# Run the userspace BPF e2e tests against an existing $(PROGRAM)-userspace,
+# as the current user. It does not build the binary, which needs bpftime.
+test-e2e-userspace: TEST_PATH ?= ./e2e
+test-e2e-userspace:
+	@if [ ! -x $(current_dir)/$(PROGRAM)-userspace ]; then \
+		echo "ERROR: $(current_dir)/$(PROGRAM)-userspace not found; run: make $(PROGRAM)-userspace"; \
+		exit 1; \
+	fi
+	XCOVER_E2E_USERSPACE_BIN=$(current_dir)/$(PROGRAM)-userspace \
+	XCOVER_E2E_USERSPACE_REQUIRE=1 \
+		go test -count=1 -tags e2e -v -run '^TestUserspace' $(TEST_PATH)
+
 .PHONY: e2e-fixtures
 # Build one binary per Go fixture module under e2e/testdata, that is every
 # directory with a go.mod. The C++ fixture compiles in-test. The e2e
 # harness uses the binaries when XCOVER_E2E_FIXTURES points at
-# E2E_FIXTURES_DIR. Needs no cgo and no submodule.
+# E2E_FIXTURES_DIR. Needs no cgo.
 E2E_FIXTURES_DIR ?= /tmp/xcover-e2e-fixtures
 e2e-fixtures:
 	mkdir -p $(E2E_FIXTURES_DIR)
@@ -110,10 +106,7 @@ e2e-fixtures:
 
 .PHONY: docs
 docs:
-	CC=gcc \
-	CGO_CFLAGS=$(CGO_CFLAGS) \
-	CGO_LDFLAGS=$(CGO_LDFLAGS) \
-		GOARCH=$(GOARCH) \
+	GOARCH=$(GOARCH) \
 		go run docs/docs.go
 
 .PHONY: $(PROGRAM)/bpf
@@ -121,28 +114,17 @@ $(PROGRAM)/bpf: $(OUTPUT) $(VMLINUXH)
 	clang $(CFLAGS) -g -O2 -c -target bpf \
 		-o $(OUTPUT)/trace.bpf.o bpf/trace.bpf.c
 
-.PHONY: $(foreach compile_mode,$(COMPILE_MODES),$(LIBBPFGO)-$(compile_mode))
-$(foreach compile_mode,$(COMPILE_MODES),$(LIBBPFGO)-$(compile_mode)):
-	[ -e $(LIBBPFGO)/.git ] || $(git) submodule update --init --recursive
-	make -C $(LIBBPFGO) $@
-
-.PHONY: $(BPFTOOL)
-$(BPFTOOL):
-	$(git) clone --recurse-submodules $(BPFTOOL_GIT) && \
-		make -C $(BPFTOOL)/src && \
-		sudo make -C $(BPFTOOL)/src install-bin
-
 .PHONY: $(VMLINUXH)
 $(VMLINUXH):
-ifeq ($(wildcard $(bpftool)),)
-	@echo "ERROR: could not find bpftool"
-	@exit 1
-endif
-	@if [ ! -f $(BTFFILE) ]; then \
-		echo "ERROR: kernel does not seem to support BTF"; \
-		exit 1; \
-	fi
 	@if [ ! -f bpf/$(VMLINUXH) ]; then \
+		if [ ! -x "$(bpftool)" ]; then \
+			echo "ERROR: could not find bpftool"; \
+			exit 1; \
+		fi; \
+		if [ ! -f $(BTFFILE) ]; then \
+			echo "ERROR: kernel does not seem to support BTF"; \
+			exit 1; \
+		fi; \
 		echo "INFO: generating $(VMLINUXH) from $(BTFFILE)"; \
 		$(bpftool) btf dump file $(BTFFILE) format c > bpf/$(VMLINUXH); \
 	fi
@@ -156,7 +138,6 @@ BUILD_IMAGE := ghcr.io/maxgio92/xcover-build@sha256:731f2ca9a5262a9239ad089acd8e
 BUILD_IMAGE_USERSPACE := ghcr.io/maxgio92/xcover-build@sha256:c97795774ad0aa3d9208734bf0b1740a268202c190bffc67fb53a5955b2a269b
 
 define build-in-container
-	$(git) submodule update --init --recursive
 	docker run --rm \
 		--user $(shell id -u):$(shell id -g) \
 		-e GOCACHE=/work/.cache/go-build \
@@ -180,30 +161,48 @@ xcover-container-userspace:
 # Build the bpftime shared libraries and copy them into the embed directory so
 # that "go build" picks them up when compiling xcover with userspace BPF support.
 #
-# Prerequisites: cmake >= 3.16, a C++17 compiler, libelf, zlib.
+# Prerequisites: cmake >= 3.16, a C++17 compiler, libelf, zlib, LLVM 18,
+# boost.
 
 BPFTIME_GIT      := https://github.com/eunomia-bpf/bpftime.git
-# Pinned to 1226e299b86c (2026-10-29), the first master commit past v0.9.0
-# that carries every fix xcover used to patch in: handler fd bounds checks
-# (#671), link close cascading to the perf event slot (#672) and the bpftool
-# submodule bump for GCC 14 and 6.15+ BTF builds (#673). Pin the next tagged
-# release once upstream cuts one.
-BPFTIME_COMMIT   := 1226e299b86c664b48d86964e23ea5eb9897b4c5
+# Pinned to a master commit whose syscall server traps raw syscalls through
+# seccomp user notification when BPFTIME_GO_SECCOMP is set. xcover loads BPF
+# with a pure Go loader that issues raw syscalls and never calls libc, so
+# libc symbol interposition alone does not see them. No tagged release carries
+# that path (v0.9.0 is the latest tag). The commit also contains the fixes
+# xcover depends on: handler fd bounds checks (#671), link close cascading to
+# the perf event slot (#672) and the bpftool submodule bump for GCC 14 and
+# 6.15+ BTF builds (#673). Pin a tagged release once one carries the seccomp
+# path.
+BPFTIME_COMMIT   := 96a5860fdbc95992cf6250b763e034f6eb7f9efc
 BPFTIME_DIR      := bpftime-src
 BPFTIME_BUILD    := $(BPFTIME_DIR)/build
 BPFTIME_LIBS_DST := pkg/bpftime/libs
-# Prefer brew-installed llvm@18 (compatible with bpftime's LLVM JIT) over any
-# system LLVM. If llvm@18 is not installed, LLVM18_PREFIX is empty and the
-# cmake flags below are omitted, falling back to whatever cmake finds.
-LLVM18_PREFIX    := $(shell brew --prefix llvm@18 2>/dev/null)
+# LLVM 18 is the version compatible with bpftime's LLVM JIT. LLVM18_PREFIX
+# from the environment or the command line wins. Otherwise prefer a
+# brew-installed llvm@18, then the distribution prefix /usr/lib/llvm-18.
+# "brew --prefix" prints a path even for a formula that is not installed,
+# hence the wildcard existence check. If neither exists, LLVM18_PREFIX is
+# empty and the cmake flag below is omitted, falling back to whatever cmake
+# finds.
+ifndef LLVM18_PREFIX
+LLVM18_PREFIX    := $(firstword \
+	$(wildcard $(shell brew --prefix llvm@18 2>/dev/null)) \
+	$(wildcard /usr/lib/llvm-18))
+endif
 
 .PHONY: bpftime-libs
 bpftime-libs:
-	@if [ ! -d $(BPFTIME_DIR) ]; then \
-		$(git) clone --recurse-submodules $(BPFTIME_GIT) $(BPFTIME_DIR); \
+	@set -e; \
+	if [ ! -d $(BPFTIME_DIR) ]; then \
+		$(git) clone $(BPFTIME_GIT) $(BPFTIME_DIR); \
+	fi; \
+	if [ "$$($(git) -C $(BPFTIME_DIR) rev-parse HEAD)" != "$(BPFTIME_COMMIT)" ]; then \
+		$(git) -C $(BPFTIME_DIR) cat-file -e "$(BPFTIME_COMMIT)^{commit}" 2>/dev/null || \
+			$(git) -C $(BPFTIME_DIR) fetch origin; \
 		$(git) -C $(BPFTIME_DIR) checkout $(BPFTIME_COMMIT); \
-		$(git) -C $(BPFTIME_DIR) submodule update --init --recursive; \
-	fi
+	fi; \
+	$(git) -C $(BPFTIME_DIR) submodule update --init --recursive
 	# Build with the system compiler. -include cstdint works around LLVM 18
 	# headers missing it under newer libstdc++; -include sys/syscall.h works
 	# around bpftime relying on transitive __NR_bpf exposure dropped by newer
@@ -217,11 +216,14 @@ bpftime-libs:
 		$(if $(LLVM18_PREFIX),-DLLVM_DIR=$(LLVM18_PREFIX)/lib/cmake/llvm)
 	# Build only the two runtime libraries xcover embeds. This skips the
 	# bpftime-vm CLI, whose vendored libbpf does not compile under GCC 14+.
-	# Prepend llvm@18 (and fallback llvm-config) libdir so bpftool can resolve
-	# libLLVM.so at skel.h generation time.
-	LD_LIBRARY_PATH="$(LLVM18_PREFIX)/lib:$$(llvm-config --libdir 2>/dev/null):$$LD_LIBRARY_PATH" \
-		cmake --build $(BPFTIME_BUILD) --parallel \
-			--target bpftime-syscall-server bpftime-agent
+	# Prepend the LLVM 18 libdir (llvm-config's when LLVM18_PREFIX is empty) so
+	# bpftool can resolve libLLVM.so at skel.h generation time. An empty
+	# LD_LIBRARY_PATH entry means the current directory, so none is emitted.
+	@set -e; \
+	llvm_libdir="$(if $(LLVM18_PREFIX),$(LLVM18_PREFIX)/lib,$$(llvm-config --libdir 2>/dev/null || true))"; \
+	export LD_LIBRARY_PATH="$$llvm_libdir$${llvm_libdir:+$${LD_LIBRARY_PATH:+:}}$$LD_LIBRARY_PATH"; \
+	cmake --build $(BPFTIME_BUILD) --parallel \
+		--target bpftime-syscall-server bpftime-agent
 	mkdir -p $(BPFTIME_LIBS_DST)
 	cp $(BPFTIME_BUILD)/runtime/syscall-server/libbpftime-syscall-server.so \
 		$(BPFTIME_LIBS_DST)/bpftime-syscall-server.so
@@ -232,8 +234,6 @@ bpftime-libs:
 .PHONY: clean
 clean: clean-bpftime
 	rm -rf $(OUTPUT)
-	rm -rf $(LIBBPFGO)
-	rm -f bpf/$(VMLINUXH)
 
 .PHONY: clean-bpftime
 clean-bpftime:

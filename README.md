@@ -60,12 +60,10 @@ put `xcover` on your `PATH`.
 
 ### Build from source
 
-Building needs a kernel with BTF (`/sys/kernel/btf/vmlinux`); running does not.
-
 ```shell
-git clone --recurse-submodules https://github.com/maxgio92/xcover.git
+git clone https://github.com/maxgio92/xcover.git
 cd xcover
-make xcover            # needs clang, bpftool, gcc, libbpf, libelf and zlib headers
+make xcover            # needs Go, make, clang and the libbpf headers
 sudo install -m 0755 xcover /usr/local/bin/xcover
 ```
 

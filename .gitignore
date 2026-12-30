@@ -1,8 +1,9 @@
 /xcover
+/xcover-userspace
 /xcover-report.json
 .idea
 output/*
 *.o
-vmlinux.h
 bpftime-src
 pkg/bpftime/libs
+.cache/

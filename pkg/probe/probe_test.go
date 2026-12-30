@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
-	bpf "github.com/aquasecurity/libbpfgo"
+	"github.com/gobpfgo/gobpfgo/bpf"
+	"github.com/gobpfgo/gobpfgo/libbpf"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
@@ -74,17 +79,14 @@ func TestWithFuncCount(t *testing.T) {
 // openEmbeddedModule opens the embedded BPF object without loading it. Opening
 // only parses the ELF, so it needs no privileges; map attributes can still be
 // changed at this stage.
-func openEmbeddedModule(t *testing.T) *bpf.Module {
+func openEmbeddedModule(t *testing.T) *bpf.Object {
 	t.Helper()
 	data, err := probeFS.ReadFile(filepath.Join(outputPath, ProbePath))
 	require.NoError(t, err)
-	mod, err := bpf.NewModuleFromBufferArgs(bpf.NewModuleArgs{
-		BPFObjBuff:      data,
-		BPFObjName:      ProgName,
-		SkipMemlockBump: true,
-	})
+	name := ProgName
+	mod, err := bpf.OpenMem(data, &libbpf.BpfObjectOpenOpts{ObjectName: &name})
 	require.NoError(t, err)
-	t.Cleanup(mod.Close)
+	t.Cleanup(func() { _ = mod.Close() })
 	return mod
 }
 
@@ -106,8 +108,8 @@ func TestResizeSeenFuncs(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mod := openEmbeddedModule(t)
-			seenFuncs, err := mod.GetMap(seenFuncsBPFMapName)
-			require.NoError(t, err)
+			seenFuncs := mod.Map(seenFuncsBPFMapName)
+			require.NotNil(t, seenFuncs)
 			compiled := seenFuncs.MaxEntries()
 			require.NotZero(t, compiled)
 
@@ -121,11 +123,11 @@ func TestResizeSeenFuncs(t *testing.T) {
 // reads: a one-slot array of u64.
 func TestEmbeddedObjectHasDropsMap(t *testing.T) {
 	mod := openEmbeddedModule(t)
-	drops, err := mod.GetMap(dropsBPFMapName)
-	require.NoError(t, err)
-	require.Equal(t, bpf.MapTypeArray, drops.Type())
+	drops := mod.Map(dropsBPFMapName)
+	require.NotNil(t, drops)
+	require.Equal(t, libbpf.BPF_MAP_TYPE_ARRAY, drops.Type())
 	require.Equal(t, uint32(1), drops.MaxEntries())
-	require.Equal(t, 8, drops.ValueSize())
+	require.Equal(t, uint32(8), drops.ValueSize())
 }
 
 // TestEmbeddedObjectHasNoPrintk pins that the default BPF object keeps
@@ -216,8 +218,8 @@ func TestResizeEventsRingBuf(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mod := openEmbeddedModule(t)
-			events, err := mod.GetMap(evtRingBufBPFMapName)
-			require.NoError(t, err)
+			events := mod.Map(evtRingBufBPFMapName)
+			require.NotNil(t, events)
 			compiled := events.MaxEntries()
 			require.NotZero(t, compiled)
 
@@ -231,40 +233,349 @@ func TestResizeEventsRingBuf(t *testing.T) {
 // a 16 MiB BPF ring buffer, which the default --ringbuf-size mirrors.
 func TestEmbeddedObjectRingBufDefault(t *testing.T) {
 	mod := openEmbeddedModule(t)
-	events, err := mod.GetMap(evtRingBufBPFMapName)
-	require.NoError(t, err)
-	require.Equal(t, bpf.MapTypeRingbuf, events.Type())
+	events := mod.Map(evtRingBufBPFMapName)
+	require.NotNil(t, events)
+	require.Equal(t, libbpf.BPF_MAP_TYPE_RINGBUF, events.Type())
 	require.Equal(t, uint32(1<<24), events.MaxEntries())
 }
 
 // TestLoadError pins the load failure text: the size the kernel was asked to
 // allocate is always named, the --ringbuf-size hint follows ENOMEM only, and
-// the errno stays reachable through errors.Is. The cause mirrors libbpfgo's
-// BPFLoadObject wrapping ("failed to load BPF object: %w").
+// the errno stays reachable through errors.Is. The cause is the *libbpf.Error
+// that (*bpf.Object).Load returns, which unwraps to its errno.
 func TestLoadError(t *testing.T) {
+	const prefix = "failed to load bpf module handle_user_function with a 16777216 byte events ring buffer: "
+	const hint = "; lower --ringbuf-size"
+
 	tests := []struct {
-		name  string
-		errno unix.Errno
-		want  string
+		name     string
+		errno    unix.Errno
+		wantHint bool
 	}{
-		{
-			name:  "ENOMEM names the size and hints at the flag",
-			errno: unix.ENOMEM,
-			want:  "failed to load bpf module handle_user_function with a 16777216 byte events ring buffer: failed to load BPF object: cannot allocate memory; lower --ringbuf-size",
-		},
-		{
-			name:  "EPERM names the size without the hint",
-			errno: unix.EPERM,
-			want:  "failed to load bpf module handle_user_function with a 16777216 byte events ring buffer: failed to load BPF object: operation not permitted",
-		},
+		{name: "ENOMEM names the size and hints at the flag", errno: unix.ENOMEM, wantHint: true},
+		{name: "EPERM names the size without the hint", errno: unix.EPERM},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cause := fmt.Errorf("failed to load BPF object: %w", tt.errno)
+			cause := &libbpf.Error{Op: "bpf_object__load", Errno: tt.errno}
 			err := loadError(ProgName, 1<<24, cause)
-			require.EqualError(t, err, tt.want)
+			require.True(t, strings.HasPrefix(err.Error(), prefix), err.Error())
+			require.Equal(t, tt.wantHint, strings.HasSuffix(err.Error(), hint), err.Error())
+			require.Equal(t, tt.wantHint, errors.Is(err, unix.ENOMEM))
 			require.ErrorIs(t, err, tt.errno)
 		})
 	}
+}
+
+// fakeEvtBuf is a ring buffer whose Poll returns scripted results. onPoll
+// runs on every call with the number of calls made so far.
+type fakeEvtBuf struct {
+	polls  int
+	result func(poll int) (int, error)
+	onPoll func(poll int)
+
+	consumes      int
+	consumeErr    error
+	consumeResult func(consume int) int
+}
+
+func (f *fakeEvtBuf) Poll(int) (int, error) {
+	f.polls++
+	if f.onPoll != nil {
+		f.onPoll(f.polls)
+	}
+	if f.result == nil {
+		return 0, nil
+	}
+	return f.result(f.polls)
+}
+
+// Consume counts its calls and returns consumeErr, with the record count
+// consumeResult scripts for that call, if set.
+func (f *fakeEvtBuf) Consume() (int, error) {
+	f.consumes++
+	if f.consumeResult == nil {
+		return 0, f.consumeErr
+	}
+	return f.consumeResult(f.consumes), f.consumeErr
+}
+
+// newEvtBufProbe returns a probe whose poll loop the tests drive with a
+// fakeEvtBuf. EvtBuf stays nil, which CloseEventBuf accepts.
+func newEvtBufProbe(t *testing.T, opts ...Option) *Probe {
+	t.Helper()
+	p := NewProbe(opts...)
+	p.evtBufStop = make(chan struct{})
+	return p
+}
+
+// TestPollEventBufPause pins when the poll loop pauses: only in userspace
+// mode, and only after a poll that returned records.
+func TestPollEventBufPause(t *testing.T) {
+	records := func(int) (int, error) { return 1, nil }
+
+	t.Run("kernel mode never pauses", func(t *testing.T) {
+		// Paused, these polls would take over a second; unpaused they take
+		// microseconds, so the bound is loose.
+		const polls = 1000
+		p := newEvtBufProbe(t)
+		rb := &fakeEvtBuf{result: records, onPoll: func(poll int) {
+			if poll == polls {
+				close(p.evtBufStop)
+			}
+		}}
+
+		start := time.Now()
+		require.NoError(t, p.pollEventBuf(rb))
+		require.Less(t, time.Since(start), polls*evtRingBufPollPause/2)
+		require.Equal(t, polls, rb.polls)
+	})
+
+	t.Run("userspace mode pauses after a poll that returned records", func(t *testing.T) {
+		const polls = 20
+		p := newEvtBufProbe(t, WithUserspaceBPF())
+		rb := &fakeEvtBuf{result: records, onPoll: func(poll int) {
+			if poll == polls {
+				close(p.evtBufStop)
+			}
+		}}
+
+		start := time.Now()
+		require.NoError(t, p.pollEventBuf(rb))
+		// The last poll's pause ends on stop, so only the ones before count.
+		require.GreaterOrEqual(t, time.Since(start), (polls-1)*evtRingBufPollPause)
+		require.Equal(t, polls, rb.polls)
+	})
+
+	t.Run("userspace mode does not pause after an empty poll", func(t *testing.T) {
+		// Paused, these polls would take over a second.
+		const polls = 1000
+		p := newEvtBufProbe(t, WithUserspaceBPF())
+		rb := &fakeEvtBuf{onPoll: func(poll int) {
+			if poll == polls {
+				close(p.evtBufStop)
+			}
+		}}
+
+		start := time.Now()
+		require.NoError(t, p.pollEventBuf(rb))
+		require.Less(t, time.Since(start), polls*evtRingBufPollPause/2)
+		require.Equal(t, polls, rb.polls)
+	})
+}
+
+// TestPollEventBufStop checks that CloseEventBuf ends the poll loop from the
+// userspace mode pause, and that the ECANCELED a callback returns once
+// stopped is a clean stop.
+func TestPollEventBufStop(t *testing.T) {
+	t.Run("close during the userspace pause", func(t *testing.T) {
+		p := newEvtBufProbe(t, WithUserspaceBPF())
+		polled := make(chan struct{})
+		var once sync.Once
+		rb := &fakeEvtBuf{
+			result: func(int) (int, error) { return 1, nil },
+			onPoll: func(int) { once.Do(func() { close(polled) }) },
+		}
+
+		done := make(chan error, 1)
+		go func() { done <- p.pollEventBuf(rb) }()
+		<-polled
+		p.CloseEventBuf()
+
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("poll loop did not return after CloseEventBuf")
+		}
+	})
+
+	t.Run("callback cancelled by stop", func(t *testing.T) {
+		for _, opts := range [][]Option{nil, {WithUserspaceBPF()}} {
+			p := newEvtBufProbe(t, opts...)
+			rb := &fakeEvtBuf{result: func(int) (int, error) {
+				close(p.evtBufStop)
+				return 0, &libbpf.Error{Op: "ring_buffer__poll", Errno: unix.ECANCELED}
+			}}
+
+			require.NoError(t, p.pollEventBuf(rb))
+			require.Equal(t, 1, rb.polls)
+		}
+	})
+}
+
+// TestPollEventBufError checks that a poll interrupted by a signal is retried
+// and that any other poll error is returned.
+func TestPollEventBufError(t *testing.T) {
+	for _, opts := range [][]Option{nil, {WithUserspaceBPF()}} {
+		p := newEvtBufProbe(t, opts...)
+		rb := &fakeEvtBuf{result: func(poll int) (int, error) {
+			if poll < 3 {
+				return 0, &libbpf.Error{Op: "ring_buffer__poll", Errno: unix.EINTR}
+			}
+			return 0, &libbpf.Error{Op: "ring_buffer__poll", Errno: unix.EINVAL}
+		}}
+
+		err := p.pollEventBuf(rb)
+		require.ErrorIs(t, err, unix.EINVAL)
+		require.ErrorContains(t, err, "error polling ring buffer events")
+		require.Equal(t, 3, rb.polls)
+	}
+}
+
+// TestDrainEventBuf checks that the final drain waits for a running poll,
+// consumes the ring, once in kernel mode, and ends the poll loop without
+// closing evtBufStop, which would cancel the callbacks delivering the
+// consumed records.
+func TestDrainEventBuf(t *testing.T) {
+	for _, userspace := range []bool{false, true} {
+		var opts []Option
+		if userspace {
+			opts = append(opts, WithUserspaceBPF())
+		}
+		p := newEvtBufProbe(t, opts...)
+		polling := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		rb := &fakeEvtBuf{
+			result: func(int) (int, error) { return 1, nil },
+			onPoll: func(int) {
+				once.Do(func() {
+					close(polling)
+					<-release
+				})
+			},
+		}
+
+		pollDone := make(chan error, 1)
+		go func() { pollDone <- p.pollEventBuf(rb) }()
+		<-polling
+
+		drainDone := make(chan error, 1)
+		go func() { drainDone <- p.drainEventBuf(rb) }()
+		require.Eventually(t, p.evtBufDrained.Load, 5*time.Second, time.Millisecond)
+		select {
+		case <-drainDone:
+			t.Fatal("drain consumed while a poll was running")
+		default:
+		}
+		close(release)
+
+		for _, done := range []chan error{drainDone, pollDone} {
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("drain or poll loop did not return")
+			}
+		}
+		if userspace {
+			require.Greater(t, rb.consumes, 1)
+		} else {
+			require.Equal(t, 1, rb.consumes)
+		}
+		require.Equal(t, 1, rb.polls, "no poll may start once the drain was requested")
+		select {
+		case <-p.evtBufStop:
+			t.Fatal("drain must leave evtBufStop open")
+		default:
+		}
+	}
+
+	// Under bpftime a record reserved but not yet submitted makes Consume
+	// return (0, nil) while committed records sit behind it.
+	t.Run("userspace mode consumes past a busy record", func(t *testing.T) {
+		const busy, late = 3, 6
+		p := newEvtBufProbe(t, WithUserspaceBPF())
+		var lastRecord time.Time
+		rb := &fakeEvtBuf{consumeResult: func(consume int) int {
+			if consume != busy+1 && consume != late {
+				return 0
+			}
+			lastRecord = time.Now()
+			return 2
+		}}
+
+		require.NoError(t, p.drainEventBuf(rb))
+		require.Greater(t, rb.consumes, late)
+		require.GreaterOrEqual(t, time.Since(lastRecord), evtRingBufDrainQuietPeriod)
+	})
+
+	// A poll that outlasts the quiet period leaves the drain one Consume: had
+	// the clock started after the lock, the drain would wait the period again.
+	t.Run("userspace mode counts the wait for a running poll as quiet", func(t *testing.T) {
+		p := newEvtBufProbe(t, WithUserspaceBPF())
+		polling := make(chan struct{})
+		release := make(chan struct{})
+		rb := &fakeEvtBuf{onPoll: func(int) {
+			close(polling)
+			<-release
+		}}
+
+		pollDone := make(chan error, 1)
+		go func() { pollDone <- p.pollEventBuf(rb) }()
+		<-polling
+
+		drainDone := make(chan error, 1)
+		go func() { drainDone <- p.drainEventBuf(rb) }()
+		require.Eventually(t, p.evtBufDrained.Load, 5*time.Second, time.Millisecond)
+		time.Sleep(evtRingBufDrainQuietPeriod)
+		close(release)
+
+		require.NoError(t, <-drainDone)
+		require.NoError(t, <-pollDone)
+		require.Equal(t, 1, rb.consumes)
+	})
+
+	// A running poll that delivers records earns no quiet credit: one
+	// Consume would stop at a record reserved but not yet submitted.
+	t.Run("userspace mode restarts the quiet period after a running poll with records", func(t *testing.T) {
+		p := newEvtBufProbe(t, WithUserspaceBPF())
+		polling := make(chan struct{})
+		release := make(chan struct{})
+		var polled time.Time
+		rb := &fakeEvtBuf{
+			result: func(int) (int, error) {
+				polled = time.Now()
+				return 1, nil
+			},
+			onPoll: func(int) {
+				close(polling)
+				<-release
+			},
+		}
+
+		pollDone := make(chan error, 1)
+		go func() { pollDone <- p.pollEventBuf(rb) }()
+		<-polling
+
+		drainDone := make(chan error, 1)
+		go func() { drainDone <- p.drainEventBuf(rb) }()
+		require.Eventually(t, p.evtBufDrained.Load, 5*time.Second, time.Millisecond)
+		time.Sleep(evtRingBufDrainQuietPeriod)
+		close(release)
+
+		require.NoError(t, <-drainDone)
+		require.NoError(t, <-pollDone)
+		require.Greater(t, rb.consumes, 1)
+		require.GreaterOrEqual(t, time.Since(polled), evtRingBufDrainQuietPeriod)
+	})
+
+	t.Run("kernel mode consumes once", func(t *testing.T) {
+		p := newEvtBufProbe(t)
+		rb := &fakeEvtBuf{consumeResult: func(int) int { return 0 }}
+
+		require.NoError(t, p.drainEventBuf(rb))
+		require.Equal(t, 1, rb.consumes)
+	})
+
+	t.Run("consume error", func(t *testing.T) {
+		p := newEvtBufProbe(t)
+		rb := &fakeEvtBuf{consumeErr: &libbpf.Error{Op: "ring_buffer__consume", Errno: unix.EINVAL}}
+
+		err := p.drainEventBuf(rb)
+		require.ErrorIs(t, err, unix.EINVAL)
+		require.ErrorContains(t, err, "error consuming ring buffer events")
+	})
 }

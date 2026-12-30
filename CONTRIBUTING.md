@@ -6,42 +6,26 @@ change xcover. For how the code fits together read
 
 ## Prerequisites
 
-xcover links libbpf statically from the `libbpfgo` git submodule and embeds a
-BPF object compiled with clang. You need:
+xcover loads its BPF program with a pure Go loader and embeds a BPF object
+compiled with clang. The kernel-mode build needs no cgo. You need:
 
 | Tool | Why | Version used in CI |
 |---|---|---|
-| Go | frontend | `go.mod` toolchain (1.26.x) |
-| gcc, make, pkg-config | cgo and the libbpf build | Ubuntu default |
+| Go | frontend | version from `go.mod` (1.27.x) |
+| make | runs the build targets | Ubuntu default |
 | clang, llvm | compile `bpf/trace.bpf.c` to BPF bytecode | Ubuntu default |
-| bpftool | dump `bpf/vmlinux.h` from the running kernel's BTF | v7.3.0, built from source |
-| libelf-dev, zlib1g-dev | link-time dependencies of libbpf | Ubuntu default |
-| libbpf-dev | `bpf/bpf_helpers.h` and `bpf/bpf_core_read.h`, included by `bpf/trace.bpf.c` | Ubuntu default, then overridden (see below) |
-| linux-headers | BPF helper headers | matching `uname -r` |
-| A kernel with BTF | `/sys/kernel/btf/vmlinux` must exist to generate `vmlinux.h` | GitHub `ubuntu-latest` |
+| libbpf-dev | `bpf/bpf_helpers.h` and `bpf/bpf_core_read.h`, included by `bpf/trace.bpf.c` | Ubuntu default |
+| bpftool (optional) | regenerates `bpf/vmlinux.h` from `/sys/kernel/btf/vmlinux` when the committed file is absent | not installed |
 
 On Debian or Ubuntu:
 
 ```shell
-sudo apt-get install clang llvm gcc make pkg-config libelf-dev zlib1g-dev libbpf-dev linux-headers-$(uname -r)
+sudo apt-get install clang llvm libbpf-dev make
 ```
 
-Most distributions ship a `bpftool` package. CI builds bpftool v7.3.0 from
-source and, before that, installs the libbpf bundled in the same tree so the
-BPF compile sees newer headers than the distribution's `libbpf-dev` (see
-`.github/workflows/ci.yml`). Do the same when `bpf/bpf_helpers.h` is missing
-or too old for `bpf/trace.bpf.c`:
-
-```shell
-git clone --branch v7.3.0 --recurse-submodules https://github.com/libbpf/bpftool.git
-sudo make -C bpftool/libbpf/src install && sudo ldconfig
-make -C bpftool/src && sudo make -C bpftool/src install
-```
-
-Extra prerequisites for the userspace BPF build (`make xcover-userspace`):
-cmake 3.16+, a C++17 compiler and LLVM 18 (bpftime's JIT). The Makefile looks
-for LLVM 18 through `brew --prefix llvm@18`; on Linux without Homebrew it falls
-back to whatever cmake finds.
+The userspace BPF build (`make xcover-userspace`) has extra prerequisites and
+produces a dynamically linked binary; see
+[docs/userspace-bpf.md](docs/userspace-bpf.md#prerequisites).
 
 If you prefer not to install any of this, `make xcover-container` runs the
 build inside the pinned `ghcr.io/maxgio92/xcover-build` image. It still needs
@@ -51,29 +35,23 @@ Docker and a BTF-enabled host kernel, because the container mounts
 ## Get the source
 
 ```shell
-git clone --recurse-submodules https://github.com/maxgio92/xcover.git
+git clone https://github.com/maxgio92/xcover.git
 ```
-
-If you cloned without `--recurse-submodules`, run
-`git submodule update --init --recursive`. The `libbpfgo` submodule commit must
-match the `github.com/aquasecurity/libbpfgo` version in `go.mod`; CI enforces
-this in the `submodule-sync` job. When Dependabot bumps libbpfgo in `go.mod`,
-move the submodule to the same commit in the same PR.
 
 ## Build
 
 | Target | What it does |
 |---|---|
-| `make xcover` | Builds libbpf from the submodule, compiles the BPF object, builds the `xcover` binary. Use this first. |
+| `make xcover` | Compiles the BPF object and builds the `xcover` binary. Use this first. |
 | `make xcover/bpf` | Compiles only `bpf/trace.bpf.c` into `pkg/probe/output/trace.bpf.o`. Generates `bpf/vmlinux.h` if missing. |
-| `make xcover/frontend` | Builds only the Go binary. Needs the BPF object and libbpf already built, because the object is embedded with `go:embed`. |
-| `make xcover-userspace` | Clones and builds the pinned bpftime commit, embeds the two shared libraries and builds `xcover-userspace` with `-tags userspace`. |
+| `make xcover/frontend` | Builds only the Go binary. Needs the BPF object already built, because the object is embedded with `go:embed`. |
+| `make xcover-userspace` | Clones and builds the pinned bpftime commit, embeds the two shared libraries and builds the dynamically linked `xcover-userspace` with `-tags userspace` and cgo. |
 | `make bpftime-libs` | Only the bpftime step above. |
 | `make xcover-container`, `make xcover-container-userspace` | Same as `make xcover` / `make xcover-userspace` inside the build image. |
-| `make clean` | Removes build output and the bpftime checkout. It also removes the `libbpfgo` working tree, so run `git submodule update --init --recursive` afterwards. |
+| `make clean` | Removes build output and the bpftime checkout. |
 
-Plain `go build` does not work from a fresh checkout: it needs the CGO flags
-set by the Makefile and the embedded BPF object.
+Plain `go build` does not work from a fresh checkout, because it needs the
+embedded BPF object that `make xcover/bpf` compiles.
 
 ## Test
 
@@ -106,6 +84,13 @@ The e2e harness skips when `XCOVER_E2E_BIN` is unset, when stale
 ```shell
 sudo env XCOVER_E2E_BIN="$PWD/xcover" XCOVER_E2E_REQUIRE=1 /tmp/xcover-e2e.test -test.v
 ```
+
+`make test-e2e-userspace` runs the userspace BPF tests as the current user,
+without root, against an existing `./xcover-userspace` (see
+[docs/userspace-bpf.md](docs/userspace-bpf.md) for the build). The other e2e
+recipes skip those tests, because they do not set `XCOVER_E2E_USERSPACE_BIN`.
+The CI `e2e-userspace` job builds the bpftime libraries and
+`xcover-userspace`, then runs this target as the runner user.
 
 Any xcover error past the preconditions, including a denied BPF load, fails
 the test. A green run without root and without the variable proves little;
@@ -181,7 +166,9 @@ carry the upstream fix (6.6.35, 6.9.5, 6.10 or newer), so a `SKIP` line for
 ## Lint
 
 CI runs `gofmt -l .`, `go mod verify`, and `go vet` for the default, `e2e`,
-`e2etest`, `integration` and `docs` build tags. Run `gofmt -w .` before pushing.
+`e2etest`, `integration` and `docs` build tags. The `e2e-userspace` job vets
+the `userspace` tag, which needs the bpftime libraries. Run `gofmt -w .`
+before pushing.
 
 ## Documentation
 
@@ -215,7 +202,7 @@ CI runs `make docs` and fails when the generated files differ from the commit.
   groups plus "Other Changes" for subjects outside the convention, and link to
   the full changelog.
 - Open pull requests against `main`. Keep them focused; CI must pass
-  (`build`, `submodule-sync`, `test`, `e2e`, `e2e-kernel`, `coverage`,
+  (`build`, `test`, `e2e`, `e2e-kernel`, `coverage`,
   `lint`).
 - Changes to `bpf/trace.bpf.c` need a rebuilt BPF object; run at least
   `make xcover` and the e2e tests locally.

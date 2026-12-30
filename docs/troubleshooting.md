@@ -167,6 +167,22 @@ error. Stop any running xcover or other bpftime process that uses the
 segment. Then remove the file (`rm /dev/shm/bpftime_maps_shm`, or `bpftimetool
 remove`) before the new value takes effect.
 
+## `refusing the bpftime shared segment <path>`
+
+Printed by `xcover run --userspace-bpf` (`CheckShm` in
+`pkg/bpftime/bpftime.go`) before the bpftime syscall server is loaded.
+
+**Cause.** The file at `<path>` exists and is not a regular file owned by the
+user that runs xcover; the message names its owner. bpftime would map it
+whoever owns it, so its owner would control the programs xcover runs. Root is
+refused too, for example on a file left by an unprivileged
+`xcover run --userspace-bpf`.
+
+**Fix.** Remove the file once no bpftime session uses it, or run xcover as
+the user that owns it. When the message says the path is not a regular file,
+set `BPFTIME_GLOBAL_SHM_NAME` to a segment name or unset it. See
+[userspace-bpf.md](userspace-bpf.md#running-as-different-users).
+
 ## `--pid is not enforced by bpftime; drop --pid or run without --userspace-bpf`
 
 Printed by `xcover run` (`pkg/cmd/run/run.go`) before the daemon starts, so

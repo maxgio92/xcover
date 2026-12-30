@@ -150,6 +150,52 @@ func checkLockFile(path string, euid int, open func(string) error) error {
 	return nil
 }
 
+// CheckShm returns an error when the segment file at path exists and is not a
+// regular file owned by the current user. The segment holds the programs
+// bpftime runs, and bpftime maps an existing file whoever owns it, so its
+// owner would control what this xcover runs.
+//
+// Like CheckLifecycleLock it is a no-op in the re-executed process, where the
+// syscall server has already opened the file.
+func CheckShm(path string) error {
+	if os.Getenv(envSentinel) == "1" {
+		return nil
+	}
+
+	return checkShmOwner(path, os.Geteuid())
+}
+
+// checkShmOwner passes an absent file: bpftime creates it. O_PATH with
+// O_NOFOLLOW opens a symlink itself, needs no permission on the file and does
+// not block on a FIFO, so fstat describes what is at path. The check covers
+// only a file present before bpftime is injected: a file another user creates
+// between this check and bpftime's own open is not detected.
+func checkShmOwner(path string, euid int) error {
+	fd, err := unix.Open(path, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot open the bpftime shared segment %s: %w", path, err)
+	}
+
+	var st unix.Stat_t
+	err = unix.Fstat(fd, &st)
+	_ = unix.Close(fd)
+	if err != nil {
+		return fmt.Errorf("cannot stat the bpftime shared segment %s: %w", path, err)
+	}
+
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("refusing the bpftime shared segment %s: it is not a regular file and is owned by uid %d; BPFTIME_GLOBAL_SHM_NAME must name a segment file", path, st.Uid)
+	}
+	if int(st.Uid) != euid {
+		return fmt.Errorf("refusing the bpftime shared segment %s: it is owned by uid %d; remove it or run xcover as that user", path, st.Uid)
+	}
+
+	return nil
+}
+
 // EnsureSyscallServer injects the bpftime syscall-server library into the
 // current process if it has not been loaded yet. Injection is achieved by
 // writing the embedded library into an anonymous memfd and re-executing the

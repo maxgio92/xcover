@@ -182,3 +182,48 @@ func TestCheckLockFile(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckShmOwner(t *testing.T) {
+	euid := os.Geteuid()
+	dir := t.TempDir()
+
+	// chmod after the create, so the umask does not narrow the mode.
+	file := func(name string, mode os.FileMode) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, nil, 0o600))
+		require.NoError(t, os.Chmod(path, mode))
+		return path
+	}
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(file("target", 0o600), link))
+	fifo := filepath.Join(dir, "fifo")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+
+	for _, tc := range []struct {
+		name    string
+		path    string
+		euid    int
+		wantErr string
+	}{
+		{"an absent file passes", filepath.Join(dir, "absent"), euid, ""},
+		{"an own file with mode 0600 passes", file("private", 0o600), euid, ""},
+		// The mode bpftime creates the segment with.
+		{"an own file with mode 0644 passes", file("shared", 0o644), euid, ""},
+		{"an own file with no permission bits passes", file("closed", 0), euid, ""},
+		{"a file of another uid is refused", file("other", 0o644), euid + 1, "it is owned by uid %d; remove it or run xcover as that user"},
+		{"a symlink to an own file is refused", link, euid, "it is not a regular file and is owned by uid %d; BPFTIME_GLOBAL_SHM_NAME must name a segment file"},
+		{"a FIFO is refused", fifo, euid, "it is not a regular file and is owned by uid %d; BPFTIME_GLOBAL_SHM_NAME must name a segment file"},
+		{"a directory is refused", dir, euid, "it is not a regular file and is owned by uid %d; BPFTIME_GLOBAL_SHM_NAME must name a segment file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkShmOwner(tc.path, tc.euid)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, fmt.Sprintf("refusing the bpftime shared segment %s: "+tc.wantErr, tc.path, euid))
+		})
+	}
+
+	require.NoFileExists(t, filepath.Join(dir, "absent"))
+}

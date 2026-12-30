@@ -390,26 +390,38 @@ func TestBpftimeShmMemoryMiB(t *testing.T) {
 }
 
 // TestOptionsPreflight_UserspaceChecksLifecycleLock proves the userspace
-// preflight returns the bpftime lock check's error, and that kernel mode
-// does not run the check.
+// preflight returns the error of the bpftime lock check, then of the shared
+// segment check on the segment path, and that kernel mode runs neither.
 func TestOptionsPreflight_UserspaceChecksLifecycleLock(t *testing.T) {
 	lockErr := errors.New("lock file not openable")
+	shmErr := errors.New("segment not owned")
 	calls := 0
-	orig := checkLifecycleLock
+	var shmPaths []string
+	origLock, origShm := checkLifecycleLock, checkShm
 	checkLifecycleLock = func() error {
 		calls++
 		return lockErr
 	}
-	t.Cleanup(func() { checkLifecycleLock = orig })
+	checkShm = func(path string) error {
+		shmPaths = append(shmPaths, path)
+		return shmErr
+	}
+	t.Cleanup(func() { checkLifecycleLock, checkShm = origLock, origShm })
 
 	o := newTestOptions(t)
 	o.skipPreflight = true
 	require.NoError(t, o.preflight())
 	require.Zero(t, calls)
+	require.Empty(t, shmPaths)
 
 	o.userspaceBPF = true
 	require.ErrorIs(t, o.preflight(), lockErr)
 	require.Equal(t, 1, calls)
+	require.Empty(t, shmPaths)
+
+	lockErr = nil
+	require.ErrorIs(t, o.preflight(), shmErr)
+	require.Equal(t, []string{bpftimeShmPath(os.LookupEnv)}, shmPaths)
 }
 
 // TestOptionsSetup proves setup replaces a PID file naming another process

@@ -171,6 +171,15 @@ owner of `/tmp` and is open to everyone.
 <N>; remove it or run xcover as that user`. Remove the lock file when you
 switch users.
 
+bpftime maps an existing shared memory file whoever owns it, and the file
+holds the programs bpftime runs. So `xcover run --userspace-bpf` also refuses
+a `/dev/shm/bpftime_maps_shm` that is not a regular file owned by the user
+that runs xcover, root included, and exits with `refusing the bpftime shared
+segment <path>: it is owned by uid <N>; remove it or run xcover as that user`.
+Remove the file once no bpftime session uses it. The check covers only a file
+present before bpftime is injected. A file another user creates between the
+check and bpftime's own open is not detected.
+
 xcover cannot detect two cases, because they happen in the traced process:
 
 - A traced process run as root after an unprivileged user created the lock

@@ -231,7 +231,8 @@ func (o *Options) setup() {
 
 // preflight warns on an old-looking kernel and validates privileges before
 // any BPF object is loaded. In userspace mode it also checks that bpftime's
-// lock file can be opened.
+// lock file can be opened and that an existing shared segment file belongs to
+// the current user.
 func (o *Options) preflight() error {
 	if err := preflight.Run(
 		preflight.WithSkip(o.skipPreflight),
@@ -242,14 +243,22 @@ func (o *Options) preflight() error {
 	}
 
 	if o.userspaceBPF {
-		return checkLifecycleLock()
+		if err := checkLifecycleLock(); err != nil {
+			return err
+		}
+
+		return checkShm(bpftimeShmPath(os.LookupEnv))
 	}
 
 	return nil
 }
 
-// checkLifecycleLock is swapped by tests to observe the userspace preflight.
-var checkLifecycleLock = bpftime.CheckLifecycleLock
+// checkLifecycleLock and checkShm are swapped by tests to observe the
+// userspace preflight.
+var (
+	checkLifecycleLock = bpftime.CheckLifecycleLock
+	checkShm           = bpftime.CheckShm
+)
 
 // validatePID checks the --pid flag. libbpf maps 0 to xcover's own PID and
 // treats any negative pid as unfiltered, so a stray negative value would

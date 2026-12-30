@@ -57,8 +57,12 @@ with cgo and the external linker). The mechanism is described in
 ## Prerequisites
 
 Build the dedicated binary. The target runs `make bpftime-libs`, which clones
-the pinned bpftime commit with its submodules, builds the two shared libraries
-and copies them to `pkg/bpftime/libs/`. It then compiles the BPF object and
+the pinned bpftime commit with its submodules, downloads the prebuilt
+Frida devkits from the Frida releases on GitHub (frida-gum, which the agent
+links against, and frida-core, which only the bpftime CLI links and xcover
+does not build),
+builds the two shared libraries with cargo and copies them to
+`pkg/bpftime/libs/`. It then compiles the BPF object and
 builds xcover with `-tags userspace`, cgo and the external linker:
 
 ```sh
@@ -67,11 +71,10 @@ make xcover-userspace
 
 Build prerequisites:
 
-- For the bpftime libraries: cmake 3.16+, a C++17 compiler, boost, libelf,
-  zlib and LLVM 18. The LLVM 18 prefix is taken from `LLVM18_PREFIX` when it
-  is set (`make xcover-userspace LLVM18_PREFIX=/opt/llvm-18`), otherwise from
-  an installed `brew --prefix llvm@18`, otherwise from `/usr/lib/llvm-18`.
-  When none of them exists, cmake searches its default paths.
+- For the bpftime libraries: cargo and rustc 1.101 or later (1.100 does not
+  compile the pinned commit), a C compiler, bash, curl, tar with xz, and the
+  libelf and zlib headers. Apart from the Frida download the cargo build is
+  offline.
 - For xcover: Go, gcc for the cgo link, and clang with the libbpf headers
   (`bpf/bpf_helpers.h`) for the BPF object.
 
@@ -129,22 +132,19 @@ The agent attaches inside the traced process, and xcover gets no error when it
 does not. `xcover wait` returns, the program runs untraced and the report
 shows no function as hit. The agent does not attach when:
 
-- the traced process started without the agent preloaded, or while no
-  userspace session was running;
-- another process held bpftime's lock file
-  `/tmp/bpftime-shm-bpftime_maps_shm.lock` exclusively at the moment the
-  traced process started. xcover holds it while it starts, until
-  `xcover wait` returns, and another bpftime tool holds it while it starts
-  and while it exits. The agent does not wait for the lock;
+- the traced process started without the agent preloaded, before
+  `xcover wait` returned, or while no userspace session was running. A
+  process that outlives a session is not traced by the next one either;
 - the shared memory file `/dev/shm/bpftime_maps_shm` was removed while xcover
   was running;
-- the traced process runs as another user and cannot open the lock file or
-  the shared memory file; see
-  [Running as different users](#running-as-different-users).
+- the traced process runs as a user that cannot open the shared memory file;
+  see [Running as different users](#running-as-different-users);
+- xcover attached through a short link to a binary with a long path, and the
+  traced process cannot see xcover's temporary directory; see
+  [Limitations](#limitations).
 
-Start the traced process after `xcover wait` returns, and do not start or
-stop another bpftime tool on the host while a traced process starts. xcover
-refuses a second `xcover run` while one is running.
+Start the traced process after `xcover wait` returns. xcover refuses a second
+`xcover run` while one is running.
 
 When a userspace session ends with no function hit, `xcover run` logs the
 warning `no function was hit: in userspace mode a process is traced when it
@@ -156,38 +156,55 @@ appears in those cases too.
 
 ## Running as different users
 
-Run xcover and the traced process as the same user. bpftime serialises its
-startup through a lock file, `/tmp/bpftime-shm-bpftime_maps_shm.lock` (the
-name follows `BPFTIME_GLOBAL_SHM_NAME`), which it creates on first use and
-never removes. With the sysctl `fs.protected_regular` set to 1 or 2, the kernel
-refuses an `O_CREAT` open of an existing file in the sticky `/tmp` when the
-file belongs to neither the caller nor the owner of `/tmp`, even for root.
-bpftime opens the lock file with `O_CREAT`. So after an unprivileged user
-created the file, root cannot open it; a file created by root belongs to the
-owner of `/tmp` and is open to everyone.
+Run xcover and the traced process as the same user. bpftime creates the
+shared memory file `/dev/shm/bpftime_maps_shm` (the name follows
+`BPFTIME_GLOBAL_SHM_NAME`) with mode 0600, owned by the user that runs xcover.
+That user and root can open it, which decides who can be traced:
 
-`xcover run --userspace-bpf` checks this before it starts and exits with
-`cannot open bpftime lock file <path>: permission denied: it is owned by uid
-<N>; remove it or run xcover as that user`. Remove the lock file when you
-switch users.
+| xcover runs as | Traced process runs as | Result |
+|---|---|---|
+| a user | the same user | traced |
+| a user | root | traced, but unsafe and unsupported |
+| root | an unprivileged user | not traced |
+| a user | another unprivileged user | not traced |
 
-bpftime maps an existing shared memory file whoever owns it, and the file
-holds the programs bpftime runs. So `xcover run --userspace-bpf` also refuses
-a `/dev/shm/bpftime_maps_shm` that is not a regular file owned by the user
-that runs xcover, root included, and exits with `refusing the bpftime shared
-segment <path>: it is owned by uid <N>; remove it or run xcover as that user`.
-Remove the file once no bpftime session uses it. The check covers only a file
-present before bpftime is injected. A file another user creates between the
-check and bpftime's own open is not detected.
+A process run as root attaches to a session an unprivileged user started,
+because the agent does not check who owns the file. The file holds the eBPF
+programs the agent runs, so the unprivileged user controls code that runs as
+root. xcover cannot refuse this, because it happens in the traced process.
+Never preload the agent into a privileged process while a shared memory file
+of another user exists.
 
-xcover cannot detect two cases, because they happen in the traced process:
+In the two cases that are not traced the agent fails to open the file with
+`EACCES`, the program runs normally and the session records no hit. xcover
+cannot detect this, because it happens in the traced process.
 
-- A traced process run as root after an unprivileged user created the lock
-  file cannot open it. The agent then attaches nothing and reports nothing, so
-  the session records no hit.
-- With xcover run as root and an unprivileged traced process, the shared
-  memory file `/dev/shm/bpftime_maps_shm` is owned by root with mode 0644, so
-  the traced process cannot open it and records no hit.
+bpftime leaves the file in place when xcover stops. The next
+`xcover run --userspace-bpf` by the same user replaces it when the same
+bpftime version wrote it and no process still uses it. bpftime does not
+replace a file it did not write, for example one left by an xcover built with
+another bpftime version: its syscall server does not start, and `xcover run
+--userspace-bpf` exits with `the syscall server did not start` and names the
+file to remove.
+
+`xcover run --userspace-bpf` uses an existing file only when it is a regular
+file owned by the user that runs xcover, with no group or other permission
+bits. Otherwise it exits before it starts anything with `refusing the bpftime
+shared segment <path>` and names the owner and the mode it found. This
+includes root finding the file of another user: bpftime would map it whoever
+owns it, and its owner would control the programs root's xcover runs. xcover
+repeats the check after the syscall server started. bpftime opens the file
+itself, so a file created between the first check and that open is mapped
+before the second check stops xcover; the error then says to treat the run as
+untrusted. The second check refuses a file that is gone in the same way. After
+a successful start a file exists at the path, because bpftime either created
+it or reused it. bpftime does not remove the file when it exits, and a segment
+stays mapped after its owner removes the file. Another unprivileged user
+cannot open the file, and
+`xcover run --userspace-bpf` then exits with `cannot open the bpftime shared
+segment <path>; remove it if no bpftime session uses it, or run xcover as its
+owner: permission denied`. `/dev/shm` is sticky, so only the owner of the file
+and root can remove it.
 
 ## Limitations
 
@@ -206,23 +223,50 @@ xcover cannot detect two cases, because they happen in the traced process:
   `BPFTIME_GO_SECCOMP=1` set. This is invisible in normal use but can confuse
   process supervisors.
 - **One uprobe per function.** bpftime does not implement `uprobe_multi`, so
-  xcover attaches one perf-event uprobe per function. Attaching thousands of
-  functions is slower than in kernel mode and consumes bpftime handler slots;
-  the benchmark raises `BPFTIME_MAX_FD_COUNT` for this reason. The first
-  failed attach (`attachSingleUprobes` in `pkg/probe/probe.go`) returns an
-  error that aborts `xcover run` before readiness is signalled; the uprobes
-  already attached are detached on close.
+  xcover attaches one perf-event uprobe per function. Each one takes two
+  bpftime handler slots out of `BPFTIME_MAX_FD_COUNT` (default 6144, clamped
+  to 128 to 1048576), which is enough for about 3060 functions. Set the
+  variable for `xcover run` to trace more: 10000 functions need a little
+  over 20000. Past the limit the attach fails with `no space left on
+  device`. The first failed attach (`attachSingleUprobes` in
+  `pkg/probe/probe.go`) returns an error that aborts `xcover run` before
+  readiness is signalled; the uprobes already attached are detached on close.
+- **At most 32 functions for a long binary path.** bpftime stores the path
+  of the traced binary in each uprobe's handler slot when the absolute path
+  is shorter than 72 bytes. A longer path goes to one of 32 cells per shared
+  memory segment, so the 33rd attach would fail. For that combination
+  `xcover run` attaches through a symlink to the binary that it creates in a
+  private directory under the temporary directory (`$TMPDIR`, default
+  `/tmp`) and removes when it stops (`shortExeLink` in
+  `pkg/trace/tracer.go`). The agent resolves the link inside the traced
+  process and matches a binary by device and inode, so the traced process
+  can be started through any path, and the report shows the path given to
+  `--path`. The traced process must be able to resolve the link: when it
+  cannot see that directory, for example in a container with its own `/tmp`
+  or another mount namespace, the agent attaches no uprobe, xcover gets no
+  error and the session records no hit. Set `TMPDIR` for `xcover run` to a
+  short directory that both processes see at the same path. When the link
+  itself is 72 bytes or longer,
+  as with a long `TMPDIR`, the run fails with `bpftime attaches at most 32
+  uprobes to a binary whose absolute path is 72 bytes or longer`. A daemon
+  killed with `SIGKILL` leaves the directory behind.
 - **Ring buffer size.** bpftime needs about twice the ring buffer size plus
   two pages inside a shared memory segment of `BPFTIME_SHM_MEMORY_MB` MiB
   (default 50, clamped to 1 to 10240). `xcover run` refuses up front, before
   any daemon starts, a `--ringbuf-size` that does not fit, and names the limit
   in the error. The limit is an upper bound because other maps share the
-  segment. Set `BPFTIME_SHM_MEMORY_MB` to raise it. The variable applies only
-  when bpftime creates the segment: an existing `/dev/shm/bpftime_maps_shm`
-  left by an earlier run keeps its size. Stop any running xcover or other
-  bpftime process that uses the segment, then remove it (`rm`, or `bpftimetool
-  remove`) before the new value takes effect. `xcover run` checks the size of
-  an existing segment file rather than the variable.
+  segment. Set `BPFTIME_SHM_MEMORY_MB` to raise it. The variable applies when
+  bpftime creates the segment. bpftime replaces a segment the same bpftime
+  version left behind, unless a process still uses it, for example a traced
+  process that is still running. It does not replace a file it did not write
+  (see [Running as different users](#running-as-different-users)). A segment
+  still in use keeps its size, which `xcover run` does not
+  check: a ring buffer that does not fit it fails at load with
+  `bpf_map_create: cannot allocate memory: events`. Stop the processes that
+  use the segment before the new value takes effect.
+- **Files left behind.** A session leaves `/dev/shm/bpftime_maps_shm` and a
+  small directory `bpftime-synthetic-fs-<pid>-<n>` under `$TMPDIR`
+  (`/tmp` by default). Nothing removes them.
 
 ## Binary support
 
@@ -241,9 +285,9 @@ depends only on whether it uses the glibc dynamic linker.
 - Pure Go binaries (`CGO_ENABLED=0`) in the default build mode, where Go's
   internal linker produces a static binary with no `ld.so` dependency.
 - musl-linked binaries (for example Alpine). The shipped agent is built
-  against glibc and musl's loader fails to relocate it
-  (`__libc_single_threaded`, `getcontext` and other glibc-only symbols are
-  missing). An agent built against musl would lift this.
+  against glibc and imports glibc-only symbols (`gnu_get_libc_version`,
+  `__vasprintf_chk` and others), which musl's loader cannot resolve. An agent
+  built against musl would lift this.
 - setuid or setgid binaries. The dynamic linker ignores `LD_PRELOAD` for
   privileged executables (secure-execution mode).
 

@@ -35,7 +35,7 @@ const (
 	// but main, so the report holds only functions a test chooses to call.
 	userspaceCInclude = "--include=^(add|multiply|subtract|divide)$"
 	// bpftimeShmFile backs the segment the syscall server in xcover and the
-	// agent in the tracee share (bpftime DEFAULT_GLOBAL_SHM_NAME). bpftime
+	// agent in the tracee share (bpftime's default segment name). bpftime
 	// leaves it behind when xcover stops.
 	bpftimeShmFile = "/dev/shm/bpftime_maps_shm"
 	// userspaceNoHitsWarningText is a substring of the warning the daemon
@@ -102,13 +102,59 @@ func TestUserspaceReportsHitAndNotHit(t *testing.T) {
 // functions once each in a tight loop, so the ring buffer reader receives
 // them in batches, and checks that none is missing from the report.
 func TestUserspaceReportsEveryFunctionUnderLoad(t *testing.T) {
-	const funcCount = 3000
-	// bpftime takes about 3 fake fds per uprobe from a pool of 6144 by
-	// default (DEFAULT_MAX_FD_COUNT), as benchmark/Makefile notes.
-	env := []string{"BPFTIME_MAX_FD_COUNT=16384"}
+	runUserspaceLoadSession(t, userspaceBinary(t), t.TempDir())
+}
+
+// TestUserspaceLongPathAttachesThroughLink traces a binary whose absolute
+// path is too long for bpftime to hold once per uprobe, started through that
+// path. xcover attaches through a short symlink in a directory it creates
+// under the temporary directory, so every function must be reported hit, and
+// it must remove that directory when it stops.
+func TestUserspaceLongPathAttachesThroughLink(t *testing.T) {
+	// The length of an absolute path from which bpftime keeps the path in
+	// one of 32 cells (docs/userspace-bpf.md).
+	const bpftimeInlinePathLen = 72
 
 	xcover := userspaceBinary(t)
-	workDir := t.TempDir()
+	workDir := filepath.Join(t.TempDir(), strings.Repeat("d", bpftimeInlinePathLen))
+	if err := os.Mkdir(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	before := exeLinkDirs(t)
+
+	runUserspaceLoadSession(t, xcover, workDir)
+
+	if after := exeLinkDirs(t); !slices.Equal(after, before) {
+		t.Fatalf("link directories under %s after the session = %v, want the ones from before it %v", os.TempDir(), after, before)
+	}
+}
+
+// exeLinkDirs lists the directories under the temporary directory named
+// like the one xcover creates for the short link to a traced binary.
+func exeLinkDirs(t *testing.T) []string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(os.TempDir(), "xcover-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.DeleteFunc(matches, func(path string) bool {
+		info, err := os.Lstat(path)
+		return err != nil || !info.IsDir()
+	})
+}
+
+// runUserspaceLoadSession builds in workDir a binary that calls a few
+// thousand distinct functions once each, traces one run of it and fails
+// unless the report marks every function as traced and hit.
+func runUserspaceLoadSession(t *testing.T, xcover, workDir string) {
+	t.Helper()
+
+	const funcCount = 3000
+	// bpftime takes 2 handler slots per uprobe from a pool of 6144 by
+	// default (max_fd_count), as benchmark/Makefile notes, which leaves
+	// room for about 3060 uprobes; the larger pool keeps the test clear of
+	// that limit.
+	env := []string{"BPFTIME_MAX_FD_COUNT=16384"}
 
 	var src strings.Builder
 	for i := range funcCount {
@@ -129,6 +175,9 @@ func TestUserspaceReportsEveryFunctionUnderLoad(t *testing.T) {
 
 	report := runUserspaceSession(t, xcover, workDir, env, []string{"--path", bin, "--include=^func_[0-9]+$"}, bin)
 
+	if report.ExePath != bin {
+		t.Fatalf("report exe_path = %q, want the path given %q", report.ExePath, bin)
+	}
 	if len(report.FuncsTraced) != funcCount {
 		t.Fatalf("traced %d functions, want %d", len(report.FuncsTraced), funcCount)
 	}
@@ -193,9 +242,10 @@ func userspaceBinary(t *testing.T) string {
 	}
 	t.Logf("using userspace xcover binary: %s", xcover)
 
-	// Userspace mode is for unprivileged users. As root the result depends
-	// on who created bpftime's lock file in /tmp (docs/userspace-bpf.md), so
-	// root is an unmet precondition and not a product failure here.
+	// Userspace mode is for unprivileged users. A root run leaves a log
+	// file, and after a failure a shared memory segment, that an
+	// unprivileged run cannot open, so root is an unmet precondition and
+	// not a product failure here.
 	if os.Geteuid() == 0 {
 		userspaceSkipOrFail(t, "the userspace e2e tests are running as root; run them as an unprivileged user")
 	}

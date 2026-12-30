@@ -52,7 +52,7 @@ make bench
 | Target | Notes |
 |---|---|
 | `make bench-kernel` | Kernel uprobes. Runs `go test` under `sudo` because loading BPF needs `CAP_BPF` and `CAP_PERFMON`. |
-| `make bench-userspace` | Userspace BPF through bpftime. No `sudo`. Needs `pkg/bpftime/libs/bpftime-agent.so`, built with `make bpftime-libs` from the repository root. |
+| `make bench-userspace` | Userspace BPF through bpftime. No `sudo`. Needs `pkg/bpftime/libs/bpftime-agent.so`, built with `make bpftime-libs` from the repository root. When the absolute path of a target is 72 bytes or longer and it has more than 32 probes, as `target/miss/miss` can, the tracer attaches through a short symlink it creates under the temporary directory (see [docs/userspace-bpf.md](../docs/userspace-bpf.md#limitations)). |
 | `make bench-compare` | Compares the two result files with `benchstat` (`go install golang.org/x/perf/cmd/benchstat@latest`). |
 
 ### Custom rounds and probe count

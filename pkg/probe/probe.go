@@ -467,13 +467,14 @@ type evtBufConsumer interface {
 // events channel, because delivery blocks while the channel is full.
 //
 // In kernel mode link release waits for running handlers, so the ring is no
-// longer written and one Consume reads every record. Under bpftime it is
-// still written: closing a link only clears its shared memory slot and the
-// agent in the traced process keeps running the program. Consume also stops
-// without error at a record that is reserved but not yet submitted, hiding
-// the committed ones behind it. So userspace mode repeats Consume until
-// evtRingBufDrainQuietPeriod passes without a record, which is not a
-// completion signal.
+// longer written and one Consume reads every record. Under bpftime closing a
+// link only clears its shared memory slot (unpublish in bpftime's
+// runtime/src/handler/table.rs): the agent in the traced process then stops
+// running the program for new calls, but the close does not wait for a run
+// in progress. Consume also stops without error at a record that is reserved
+// but not yet submitted, hiding the committed ones behind it. So userspace
+// mode repeats Consume until evtRingBufDrainQuietPeriod passes without a
+// record, which is not a completion signal.
 func (p *Probe) DrainEventBuf() error {
 	return p.drainEventBuf(p.EvtBuf)
 }
@@ -523,8 +524,9 @@ func (p *Probe) CloseEventBuf() {
 }
 
 // DetachLinks destroys all BPF links, detaching the uprobes. In kernel mode
-// no new events are produced once it returns; under bpftime the agent keeps
-// writing, see DrainEventBuf. Links must be explicitly destroyed because AttachUprobeMulti
+// no new events are produced once it returns; under bpftime a run in progress
+// in the traced process can still write one, see DrainEventBuf. Links must be
+// explicitly destroyed because AttachUprobeMulti
 // and AttachUprobeOpts both return a Link that is the sole owner of the
 // uprobe attachment - closing the module alone does not detach the probes.
 // It is safe to call more than once; CloseBPFMod calls it as well.

@@ -135,7 +135,8 @@ $(OUTPUT):
 # container build
 
 BUILD_IMAGE := ghcr.io/maxgio92/xcover-build@sha256:731f2ca9a5262a9239ad089acd8ece7ffaa3d5f7cfe44a328192c4233f86864f
-BUILD_IMAGE_USERSPACE := ghcr.io/maxgio92/xcover-build@sha256:c97795774ad0aa3d9208734bf0b1740a268202c190bffc67fb53a5955b2a269b
+# The userspace image must carry the bpftime-libs prerequisites listed below.
+BUILD_IMAGE_USERSPACE := ghcr.io/maxgio92/xcover-build@sha256:fc7c8a89b360d0cd046e4fed84a96c13adce7d163f1cc3c5e708fc8d2e65f811
 
 define build-in-container
 	docker run --rm \
@@ -161,37 +162,45 @@ xcover-container-userspace:
 # Build the bpftime shared libraries and copy them into the embed directory so
 # that "go build" picks them up when compiling xcover with userspace BPF support.
 #
-# Prerequisites: cmake >= 3.16, a C++17 compiler, libelf, zlib, LLVM 18,
-# boost.
+# Prerequisites: cargo and rustc 1.101 or later (1.100 does not compile the
+# pinned commit), a C compiler, bash, curl, tar with xz, and the libelf and
+# zlib headers.
 
 BPFTIME_GIT      := https://github.com/eunomia-bpf/bpftime.git
-# Pinned to a master commit whose syscall server traps raw syscalls through
-# seccomp user notification when BPFTIME_GO_SECCOMP is set. xcover loads BPF
-# with a pure Go loader that issues raw syscalls and never calls libc, so
-# libc symbol interposition alone does not see them. No tagged release carries
-# that path (v0.9.0 is the latest tag). The commit also contains the fixes
-# xcover depends on: handler fd bounds checks (#671), link close cascading to
-# the perf event slot (#672) and the bpftool submodule bump for GCC 14 and
-# 6.15+ BTF builds (#673). Pin a tagged release once one carries the seccomp
-# path.
-BPFTIME_COMMIT   := 96a5860fdbc95992cf6250b763e034f6eb7f9efc
+# Pinned to a master commit by full hash, because no tagged release (v0.9.0
+# is the latest) carries what xcover depends on. The syscall server traps raw
+# syscalls through seccomp user notification when BPFTIME_GO_SECCOMP is set:
+# xcover loads BPF with a pure Go loader that issues raw syscalls and never
+# calls libc, so libc symbol interposition alone does not see them. The
+# runtime also keeps no lock file in /tmp. Pin a tagged release once one
+# carries both.
+BPFTIME_COMMIT   := a3f3b51d3847a09ac3748a26758183ae9f129446
 BPFTIME_DIR      := bpftime-src
-BPFTIME_BUILD    := $(BPFTIME_DIR)/build
+BPFTIME_TARGET   := $(BPFTIME_DIR)/target
 BPFTIME_LIBS_DST := pkg/bpftime/libs
-# LLVM 18 is the version compatible with bpftime's LLVM JIT. LLVM18_PREFIX
-# from the environment or the command line wins. Otherwise prefer a
-# brew-installed llvm@18, then the distribution prefix /usr/lib/llvm-18.
-# "brew --prefix" prints a path even for a formula that is not installed,
-# hence the wildcard existence check. If neither exists, LLVM18_PREFIX is
-# empty and the cmake flag below is omitted, falling back to whatever cmake
-# finds.
-ifndef LLVM18_PREFIX
-LLVM18_PREFIX    := $(firstword \
-	$(wildcard $(shell brew --prefix llvm@18 2>/dev/null)) \
-	$(wildcard /usr/lib/llvm-18))
-endif
+
+# SHA-256 of the Frida devkits bpftime's "deps" target downloads
+# (tools/build/frida.sh), in sha256sum format, per architecture as the script
+# names it. Both archives are listed, so everything the step leaves on disk
+# is checked. Frida publishes no checksum or signature, so the digests are
+# trust on first use; the frida-gum ones match the asset digests GitHub
+# reports for release 17.27.6, which reports none for 16.1.2. Update them
+# when a bpftime bump changes the versions.
+FRIDA_DIR  := $(BPFTIME_DIR)/third_party/frida
+FRIDA_ARCH := $(patsubst aarch64,arm64,$(shell uname -m))
+
+define FRIDA_SHA256_x86_64
+bc03338a2cd34fb33422174a0de1166ab6a108417c0815a7cee20fcf5b332722  frida-gum-devkit-17.27.6-linux-x86_64.tar.xz
+45a7e47c4181662611ce89c2891e5327676aaaf9e53ee205ef98f8d58a312a00  frida-core-devkit-16.1.2-linux-x86_64.tar.xz
+endef
+
+define FRIDA_SHA256_arm64
+ea0a2c7532cb7899f377ae54cd73d723b6d918f3357d9a2384e16c15ad1f1329  frida-gum-devkit-17.27.6-linux-arm64.tar.xz
+38cfb73cf29c6a09918a86b342dc5eab59d311640ea2da5c5904f16cde9e1430  frida-core-devkit-16.1.2-linux-arm64.tar.xz
+endef
 
 .PHONY: bpftime-libs
+bpftime-libs: export FRIDA_SHA256 = $(FRIDA_SHA256_$(FRIDA_ARCH))
 bpftime-libs:
 	@set -e; \
 	if [ ! -d $(BPFTIME_DIR) ]; then \
@@ -203,31 +212,28 @@ bpftime-libs:
 		$(git) -C $(BPFTIME_DIR) checkout $(BPFTIME_COMMIT); \
 	fi; \
 	$(git) -C $(BPFTIME_DIR) submodule update --init --recursive
-	# Build with the system compiler. -include cstdint works around LLVM 18
-	# headers missing it under newer libstdc++; -include sys/syscall.h works
-	# around bpftime relying on transitive __NR_bpf exposure dropped by newer
-	# glibc. Both are no-ops on older toolchains.
-	cmake -B $(BPFTIME_BUILD) -S $(BPFTIME_DIR) \
-		-DCMAKE_BUILD_TYPE=Release \
-		-DBPFTIME_UBPF_JIT=ON \
-		-DBPFTIME_LLVM_JIT=ON \
-		-DCMAKE_EXE_LINKER_FLAGS=-no-pie \
-		-DCMAKE_CXX_FLAGS="-include cstdint -include sys/syscall.h" \
-		$(if $(LLVM18_PREFIX),-DLLVM_DIR=$(LLVM18_PREFIX)/lib/cmake/llvm)
-	# Build only the two runtime libraries xcover embeds. This skips the
-	# bpftime-vm CLI, whose vendored libbpf does not compile under GCC 14+.
-	# Prepend the LLVM 18 libdir (llvm-config's when LLVM18_PREFIX is empty) so
-	# bpftool can resolve libLLVM.so at skel.h generation time. An empty
-	# LD_LIBRARY_PATH entry means the current directory, so none is emitted.
-	@set -e; \
-	llvm_libdir="$(if $(LLVM18_PREFIX),$(LLVM18_PREFIX)/lib,$$(llvm-config --libdir 2>/dev/null || true))"; \
-	export LD_LIBRARY_PATH="$$llvm_libdir$${llvm_libdir:+$${LD_LIBRARY_PATH:+:}}$$LD_LIBRARY_PATH"; \
-	cmake --build $(BPFTIME_BUILD) --parallel \
-		--target bpftime-syscall-server bpftime-agent
+	# Download the prebuilt Frida devkits, as bpftime's installation.md
+	# prescribes. The target fetches frida-gum, which the agent links
+	# against, and frida-core, which only the bpftime CLI links and xcover
+	# does not build. The cargo build itself is
+	# offline: the lockfile holds only packages of the bpftime tree.
+	$(MAKE) -C $(BPFTIME_DIR) deps
+	# The download is unverified and skipped for an archive already there,
+	# so check every archive on each build.
+	@if [ -z "$$FRIDA_SHA256" ]; then \
+		echo "bpftime-libs: no pinned Frida digest for $(FRIDA_ARCH)" >&2; exit 1; \
+	fi
+	@printf '%s\n' "$$FRIDA_SHA256" | (cd ./$(FRIDA_DIR) && sha256sum -c -) || { \
+		echo "bpftime-libs: a Frida devkit does not match its pinned digest; delete the file named above under $(FRIDA_DIR) and rerun" >&2; exit 1; }
+	# Build only the two libraries xcover embeds, not the bpftime CLI. They
+	# are byte for byte the ones the default workspace build produces.
+	cd $(BPFTIME_DIR) && cargo build --release --locked --offline \
+		--target-dir target \
+		-p bpftime_syscall_server_rs -p bpftime_agent
 	mkdir -p $(BPFTIME_LIBS_DST)
-	cp $(BPFTIME_BUILD)/runtime/syscall-server/libbpftime-syscall-server.so \
+	cp $(BPFTIME_TARGET)/release/libbpftime-syscall-server.so \
 		$(BPFTIME_LIBS_DST)/bpftime-syscall-server.so
-	cp $(BPFTIME_BUILD)/runtime/agent/libbpftime-agent.so \
+	cp $(BPFTIME_TARGET)/release/libbpftime-agent.so \
 		$(BPFTIME_LIBS_DST)/bpftime-agent.so
 	@echo "bpftime libraries copied to $(BPFTIME_LIBS_DST)"
 

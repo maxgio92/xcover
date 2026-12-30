@@ -46,7 +46,7 @@ git clone https://github.com/maxgio92/xcover.git
 | `make xcover/bpf` | Compiles only `bpf/trace.bpf.c` into `pkg/probe/output/trace.bpf.o`. Generates `bpf/vmlinux.h` if missing. |
 | `make xcover/frontend` | Builds only the Go binary. Needs the BPF object already built, because the object is embedded with `go:embed`. |
 | `make xcover-userspace` | Clones and builds the pinned bpftime commit, embeds the two shared libraries and builds the dynamically linked `xcover-userspace` with `-tags userspace` and cgo. |
-| `make bpftime-libs` | Only the bpftime step above. |
+| `make bpftime-libs` | Only the bpftime step above. It fails when a downloaded Frida devkit does not match the SHA-256 pinned in the Makefile. |
 | `make xcover-container`, `make xcover-container-userspace` | Same as `make xcover` / `make xcover-userspace` inside the build image. |
 | `make clean` | Removes build output and the bpftime checkout. |
 

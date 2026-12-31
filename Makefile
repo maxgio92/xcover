@@ -136,7 +136,7 @@ $(OUTPUT):
 
 BUILD_IMAGE := ghcr.io/maxgio92/xcover-build@sha256:1916689894c78089f6a3babc5104b1d1b9e9ebe11a11a7f667193e7ccc61ab15
 # The userspace image must carry the bpftime-libs prerequisites listed below.
-BUILD_IMAGE_USERSPACE := ghcr.io/maxgio92/xcover-build@sha256:fc7c8a89b360d0cd046e4fed84a96c13adce7d163f1cc3c5e708fc8d2e65f811
+BUILD_IMAGE_USERSPACE := ghcr.io/maxgio92/xcover-build@sha256:bf328845a9da21991a68d0af4939ab0de317cab7dfa32d9dc71e35cea0e25e51
 
 define build-in-container
 	docker run --rm \

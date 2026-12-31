@@ -134,7 +134,7 @@ $(OUTPUT):
 
 # container build
 
-BUILD_IMAGE := ghcr.io/maxgio92/xcover-build@sha256:731f2ca9a5262a9239ad089acd8ece7ffaa3d5f7cfe44a328192c4233f86864f
+BUILD_IMAGE := ghcr.io/maxgio92/xcover-build@sha256:1916689894c78089f6a3babc5104b1d1b9e9ebe11a11a7f667193e7ccc61ab15
 # The userspace image must carry the bpftime-libs prerequisites listed below.
 BUILD_IMAGE_USERSPACE := ghcr.io/maxgio92/xcover-build@sha256:fc7c8a89b360d0cd046e4fed84a96c13adce7d163f1cc3c5e708fc8d2e65f811
 

@@ -159,6 +159,46 @@ jobs:
           path: ${{ runner.temp }}/covdata-e2e
           retention-days: 7
 
+  # Runs the kernel-mode e2e suite on an arm64 runner. The release publishes
+  # an arm64 archive, and no other job executes that architecture.
+  e2e-arm64:
+    name: E2E arm64
+    runs-on: ubuntu-24.04-arm
+    needs: build
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Show kernel
+        run: uname -rm
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang \
+            llvm \
+            libbpf-dev \
+            g++ \
+            make
+
+      - name: Build xcover
+        run: make xcover GO_BUILD_FLAGS='-tags e2etest'
+
+      - name: Build e2e test binary
+        run: go test -c -tags e2e -o /tmp/xcover-e2e.test ./e2e
+
+      - name: Run e2e tests
+        run: |
+          sudo rm -f /tmp/xcover.sock /tmp/xcover.pid /tmp/xcover.log
+          sudo env XCOVER_E2E_BIN="$PWD/xcover" XCOVER_E2E_REQUIRE=1 /tmp/xcover-e2e.test -test.v -test.count=1
+
   coverage:
     name: Coverage
     runs-on: ubuntu-latest

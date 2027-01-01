@@ -311,10 +311,18 @@ jobs:
   # userspace e2e tests as the runner user: the tests refuse to run as root.
   # The bpftime build is not cached, so the job limit leaves room for it.
   e2e-userspace:
-    name: E2E userspace
-    runs-on: ubuntu-24.04
+    name: E2E userspace${{ matrix.suffix }}
+    runs-on: ${{ matrix.runner }}
     needs: build
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            suffix: ''
+          - runner: ubuntu-24.04-arm
+            suffix: ' arm64'
 
     steps:
       - name: Checkout code
